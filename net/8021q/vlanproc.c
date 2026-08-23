@@ -1,3 +1,4 @@
+/* Modified by Broadcom Corp. Portions Copyright (c) Broadcom Corp, 2012. */
 /******************************************************************************
  * vlanproc.c	VLAN Module. /proc filesystem interface.
  *
@@ -39,7 +40,15 @@ static void *vlan_seq_start(struct seq_file *seq, loff_t *pos);
 static void *vlan_seq_next(struct seq_file *seq, void *v, loff_t *pos);
 static void vlan_seq_stop(struct seq_file *seq, void *);
 static int vlandev_seq_show(struct seq_file *seq, void *v);
-
+/* AirTies Start */
+#ifdef CONFIG_AIR_BCMTAGS
+static int bcmtags_write(struct file *file, const char __user *buf, size_t size, loff_t *ppos);
+#else
+#ifdef CONFIG_INET_GRO
+static int gro_write(struct file *file, const char __user *buf, size_t size, loff_t *ppos);
+#endif /* CONFIG_INET_GRO */
+#endif /* CONFIG_AIR_BCMTAGS */
+/* AirTies End */
 /*
  *	Global Data
  */
@@ -94,10 +103,167 @@ static int vlandev_seq_open(struct inode *inode, struct file *file)
 	return single_open(file, vlandev_seq_show, PDE(inode)->data);
 }
 
+/* AirTies Start */
+#ifdef CONFIG_AIR_BCMTAGS
+static void cmd_help(struct net_device *dev, char **argv)
+{
+	printk("usage: echo cmd [ params .. ] > /proc/net/vlan/%s\n"
+		"params:\n"
+		"\tbcmmcasttag <tag in hex>\n", dev->name);
+}
+
+static void cmd_bcmmcasttag(struct net_device *dev, char **argv)
+{
+	struct vlan_dev_info *dev_info = vlan_dev_info(dev);
+	unsigned int tag;
+
+	if ((argv[1] == NULL) || (argv[2] != NULL)) {
+		cmd_help(dev, argv);
+		return;
+	}
+
+	tag = 0;
+	sscanf(argv[1], "%x", &tag);
+	if (!tag)
+		return;
+	dev_info->bcmmcasttag = tag;
+}
+
+static int bcmtags_write(struct file *file, const char __user *buf, size_t size, loff_t *ppos)
+{
+	struct seq_file *seq = (struct seq_file *)file->private_data;
+	struct net_device *dev = seq->private;
+	unsigned long n;
+	char *cmd = NULL, *p;
+	char *argv[16];
+	int i = 0;
+
+#define CMD_BUF_SIZE 1024
+	cmd = kmalloc(CMD_BUF_SIZE, GFP_USER);
+	if (!cmd) {
+		printk("kmalloc() failed\n");
+		goto out;
+	}
+
+	n = (size >= CMD_BUF_SIZE) ? CMD_BUF_SIZE - 1 : size;
+	if (copy_from_user(cmd, buf, n))
+		goto out;
+	cmd[n] = 0;
+
+	for (i = 0; i < 16; i++)
+		argv[i] = NULL;
+
+	p = cmd;
+	while (*p && strchr(" \t\r\n", *p))
+		p++;
+	if (*p == 0) {
+		cmd_help(dev, NULL);
+		goto out;
+	}
+
+	i = 0;
+	while (i < 15) {
+		argv[i++] = p;
+		while (*p && !strchr(" \t\r\n", *p))
+			p++;
+		if (*p == 0)
+			break;
+		*p++ = 0;
+		while (*p && strchr(" \t\r\n", *p))
+			p++;
+		if (*p == 0)
+			break;
+	}
+
+	if (!strcmp(argv[0], "help"))
+		cmd_help(dev, argv);
+	else if (!strcmp(argv[0], "bcmmcasttag"))
+		cmd_bcmmcasttag(dev, argv);
+	else
+		cmd_help(dev, argv);
+out:
+	if (cmd)
+		kfree(cmd);
+	return size;
+}
+#else /* CONFIG_AIR_BCMTAGS */
+#ifdef CONFIG_INET_GRO
+extern atomic_t gro_timer_init;
+static struct timer_list gro_timer;
+spinlock_t gro_lock;
+static int gro_timer_interval;
+extern struct napi_struct gro_napi;
+
+static void gro_watchdog(ulong data)
+{
+	struct net_device *gro_dev = (struct net_device *)data;
+
+	if (gro_dev->features & NETIF_F_GRO) {
+		gro_timer.expires = jiffies + gro_timer_interval;
+		add_timer(&gro_timer);
+	}
+
+	spin_lock_bh(&gro_lock);
+	generic_napi_gro_flush(&gro_napi);
+	spin_unlock_bh(&gro_lock);
+}
+
+static int gro_write(struct file *file, const char __user *buf, size_t size, loff_t *ppos)
+{
+	struct seq_file *seq = (struct seq_file *)file->private_data;
+	struct net_device *gro_dev = seq->private;
+
+	if (!atomic_read(&gro_timer_init)) {
+		spin_lock_init(&gro_lock);
+
+		init_timer(&gro_timer);
+		gro_timer.function = gro_watchdog;
+		atomic_set(&gro_timer_init, 1);
+	}
+
+	if (size < 5 || size > 8)
+		return -EINVAL;
+
+	if (strncmp(buf, "-gro", 4))
+		return -EINVAL;
+
+	sscanf(buf, "-gro %d", &gro_timer_interval);
+
+	if (gro_timer_interval > 0) {
+		gro_dev->features |= NETIF_F_GRO;
+		gro_timer.data = (ulong)gro_dev;
+		gro_timer.expires = jiffies + gro_timer_interval;
+		mod_timer(&gro_timer, jiffies + gro_timer_interval);
+		printk("\ngro enabled with interval %d\n", gro_timer_interval);
+	}
+	else {
+		gro_dev->features &= ~NETIF_F_GRO;
+		del_timer(&gro_timer);
+
+		/* flush packet */
+		gro_watchdog((ulong)gro_dev);
+		printk("\ngro disabled\n");
+	}
+
+	return size;
+}
+#endif /* CONFIG_INET_GRO */
+#endif /* CONFIG_AIR_BCMTAGS */
+/* AirTies End */
+
 static const struct file_operations vlandev_fops = {
 	.owner = THIS_MODULE,
 	.open    = vlandev_seq_open,
 	.read    = seq_read,
+/* AirTies Start */
+#ifdef CONFIG_AIR_BCMTAGS
+	.write   = bcmtags_write,
+#else
+#ifdef CONFIG_INET_GRO
+	.write   = gro_write,
+#endif /* CONFIG_INET_GRO */
+#endif /* CONFIG_AIR_BCMTAGS */
+/* AirTies End */
 	.llseek  = seq_lseek,
 	.release = single_release,
 };
@@ -292,6 +458,11 @@ static int vlandev_seq_show(struct seq_file *seq, void *offset)
 		   "%s  VID: %d	 REORDER_HDR: %i  dev->priv_flags: %hx\n",
 		   vlandev->name, dev_info->vlan_id,
 		   (int)(dev_info->flags & 1), vlandev->priv_flags);
+/* AirTies Start */
+#ifdef CONFIG_AIR_BCMTAGS
+	seq_printf(seq, "bcmmcasttag: 0x%08X\n", dev_info->bcmmcasttag);
+#endif /* CONFIG_AIR_BCMTAGS */
+/* AirTies End */
 
 	seq_printf(seq, fmt64, "total frames received", stats->rx_packets);
 	seq_printf(seq, fmt64, "total bytes received", stats->rx_bytes);

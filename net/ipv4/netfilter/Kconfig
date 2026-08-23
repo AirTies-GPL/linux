@@ -132,6 +132,15 @@ config IP_NF_TARGET_LOG
 
 	  To compile it as a module, choose M here.  If unsure, say N.
 
+config IP_NF_TARGET_SKIPCTF
+	tristate "SKIPCTF target support"
+	default m if NETFILTER_ADVANCED=n
+	help
+	  This option will NOT forward the bridging and routing paths for packet by CTF.
+	  configuration like:
+	    iptables -A REROUTING -p tcp -j SKIPCTF
+
+	  To compile it as a module, choose M here.  If unsure, say N.
 config IP_NF_TARGET_ULOG
 	tristate "ULOG target support"
 	default m if NETFILTER_ADVANCED=n
@@ -201,6 +210,14 @@ config IP_NF_TARGET_REDIRECT
 	  mapped onto the incoming interface's address, causing the packets to
 	  come to the local machine instead of passing through.  This is
 	  useful for transparent proxies.
+
+	  To compile it as a module, choose M here.  If unsure, say N.
+
+config IP_NF_TARGET_CONE
+	tristate "CONE target support"
+	depends on NF_NAT
+	help
+	  CONE is one-to-one NAT.
 
 	  To compile it as a module, choose M here.  If unsure, say N.
 
@@ -277,6 +294,11 @@ config NF_NAT_H323
 	tristate
 	depends on NF_CONNTRACK && NF_NAT
 	default NF_NAT && NF_CONNTRACK_H323
+
+config NF_NAT_AUTOFW
+	tristate
+	depends on IP_NF_IPTABLES && NF_CONNTRACK && NF_NAT
+	default NF_NAT
 
 config NF_NAT_SIP
 	tristate

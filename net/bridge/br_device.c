@@ -1,3 +1,4 @@
+/* Modified by Broadcom Corp. Portions Copyright (c) Broadcom Corp, 2012. */
 /*
  *	Device handling code
  *	Linux ethernet bridge
@@ -22,14 +23,53 @@
 #include <asm/uaccess.h>
 #include "br_private.h"
 
+#include <typedefs.h>
+#include <bcmdefs.h>
+#ifdef HNDCTF
+#include <ctf/hndctf.h>
+#endif /* HNDCTF */
+
+/* AirTies Start */
+int automesh_hacks_enabled = 0;
+EXPORT_SYMBOL(automesh_hacks_enabled);
+
+#ifdef HNDCTF
+bool suspend_ctf = false;
+EXPORT_SYMBOL(suspend_ctf);
+#endif /* HNDCTF */
+/* AirTies End */
+
 /* net device transmit always called with BH disabled */
-netdev_tx_t br_dev_xmit(struct sk_buff *skb, struct net_device *dev)
+netdev_tx_t BCMFASTPATH_HOST br_dev_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct net_bridge *br = netdev_priv(dev);
 	const unsigned char *dest = skb->data;
 	struct net_bridge_fdb_entry *dst;
 	struct net_bridge_mdb_entry *mdst;
 	struct br_cpu_netstats *brstats = this_cpu_ptr(br->stats);
+	
+#ifdef HNDCTF
+	/* For broadstream iqos inbound traffic. 
+	  * Inbound traffic need to apply qdisc rule to br interface, and ctf need to use 
+	  * dev_queue_xmit of bridge dev to transmit packet. 
+	  * Add fastpath here to forward packet from br to eth0/1/2 directly if this packet 
+	  * is cached in ctf ip entry.
+	  */
+	if (CTF_IS_PKTTOBR(skb)) {
+		const struct net_device_ops *ops = NULL;
+		struct net_device *tmpdev = skb->dev;
+		int rc = -1;
+
+		ops = ((struct net_device *)(skb->ctf_ipc_txif))->netdev_ops;
+		if (ops) {
+			skb->dev = (struct net_device *)(skb->ctf_ipc_txif);
+			rc = ops->ndo_start_xmit(skb, (struct net_device *)(skb->ctf_ipc_txif));
+			if (rc == NETDEV_TX_OK)
+				return rc;
+			skb->dev = tmpdev;
+		}
+	}
+#endif /* HNDCTF */
 
 #ifdef CONFIG_BRIDGE_NETFILTER
 	if (skb->nf_bridge && (skb->nf_bridge->mask & BRNF_BRIDGED_DNAT)) {
@@ -64,10 +104,17 @@ netdev_tx_t br_dev_xmit(struct sk_buff *skb, struct net_device *dev)
 			br_multicast_deliver(mdst, skb);
 		else
 			br_flood_deliver(br, skb);
-	} else if ((dst = __br_fdb_get(br, dest)) != NULL)
+/* AirTies Start */
+	} else if (automesh_hacks_enabled) {
+		/* br_flood_deliver() makes multiple calls to NF_BR_LOCAL_OUT bridge hook causing duplicate calling of automesh hook. */
+		/* Lets just deliver here to one of the suitable ports assuming the automesh will redirect to the correct port */
+		br_flood_deliver_to_one(br, skb);
+/* AirTies End */
+	} else if ((dst = __br_fdb_get(br, dest)) != NULL) {
 		br_deliver(dst->dst, skb);
-	else
+	} else {
 		br_flood_deliver(br, skb);
+	}
 
 out:
 	rcu_read_unlock();

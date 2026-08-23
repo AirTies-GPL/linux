@@ -145,6 +145,9 @@
 #include <linux/mroute.h>
 #include <linux/netlink.h>
 
+#include <typedefs.h>
+#include <bcmdefs.h>
+
 /*
  *	Process Router Attention IP option (RFC 2113)
  */
@@ -264,6 +267,45 @@ int ip_local_deliver(struct sk_buff *skb)
 	return NF_HOOK(NFPROTO_IPV4, NF_INET_LOCAL_IN, skb, skb->dev, NULL,
 		       ip_local_deliver_finish);
 }
+#ifdef CTF_LOCAL
+int ctf_net_proto_handler(struct sk_buff *skb, int network_offset, int iphlen)
+{
+	struct iphdr *iph;
+	int protocol;
+	skb_reset_mac_header(skb);
+	skb_set_network_header(skb, network_offset);
+	skb_set_transport_header(skb, network_offset+iphlen);
+
+	iph = ip_hdr(skb);
+
+	if (skb_dst(skb) == NULL) {
+		int err;
+		err = ip_route_input_noref(skb, iph->daddr, iph->saddr,
+			       iph->tos, skb->dev);
+		if (unlikely(err)) {
+			return 1;
+		}
+	}
+
+	protocol = ip_hdr(skb)->protocol;
+	__skb_pull(skb, network_offset+iphlen);
+
+	{
+		int hash;
+		const struct net_protocol *ipprot;
+
+		hash = protocol & (MAX_INET_PROTOS - 1);
+		rcu_read_lock();
+		ipprot = rcu_dereference(inet_protos[hash]);
+		rcu_read_unlock();
+		if (ipprot != NULL) {
+			return ipprot->handler(skb);
+		}
+	}
+	return -1;
+}
+EXPORT_SYMBOL(ctf_net_proto_handler);
+#endif /* CTF_LOCAL */
 
 static inline int ip_rcv_options(struct sk_buff *skb)
 {
@@ -314,7 +356,7 @@ drop:
 	return -1;
 }
 
-static int ip_rcv_finish(struct sk_buff *skb)
+static int BCMFASTPATH_HOST ip_rcv_finish(struct sk_buff *skb)
 {
 	const struct iphdr *iph = ip_hdr(skb);
 	struct rtable *rt;
@@ -372,7 +414,7 @@ drop:
 /*
  * 	Main IP Receive routine.
  */
-int ip_rcv(struct sk_buff *skb, struct net_device *dev, struct packet_type *pt, struct net_device *orig_dev)
+int BCMFASTPATH_HOST ip_rcv(struct sk_buff *skb, struct net_device *dev, struct packet_type *pt, struct net_device *orig_dev)
 {
 	struct iphdr *iph;
 	u32 len;
@@ -439,6 +481,12 @@ int ip_rcv(struct sk_buff *skb, struct net_device *dev, struct packet_type *pt, 
 
 	/* Must drop socket now because of tproxy. */
 	skb_orphan(skb);
+
+	/* Skip NF lookup of TCP ACKs for SMB data packets */
+	if (ip_hdr(skb)->protocol == IPPROTO_TCP) {
+		__be16 *th = (__be16 *)(((__u8 *)ip_hdr(skb)) + (ip_hdr(skb)->ihl << 2));
+		skb->tcpf_smb = (th[1] == htons(0x01bd)); /* SMB data */
+	}
 
 	return NF_HOOK(NFPROTO_IPV4, NF_INET_PRE_ROUTING, skb, dev, NULL,
 		       ip_rcv_finish);

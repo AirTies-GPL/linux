@@ -114,7 +114,6 @@ static void md5_transform(u32 *hash, u32 const *in)
 	hash[3] += d;
 }
 
-/* XXX: this stuff can be optimized */
 static inline void le32_to_cpu_array(u32 *buf, unsigned int words)
 {
 	while (words--) {
@@ -149,6 +148,72 @@ static int md5_init(struct shash_desc *desc)
 
 	return 0;
 }
+
+/* AirTies Start */
+#ifdef CONFIG_CRYPTO_MD5_EXP_FUNC
+int _md5sum(const u8 *data, unsigned int len, u8 *out)
+{
+	struct md5_state _mctx;
+	struct md5_state *mctx = &_mctx;
+	u32 avail;
+	mctx->hash[0] = 0x67452301;
+	mctx->hash[1] = 0xefcdab89;
+	mctx->hash[2] = 0x98badcfe;
+	mctx->hash[3] = 0x10325476;
+	mctx->byte_count = 0;
+	avail = sizeof(mctx->block) - (mctx->byte_count & 0x3f);
+
+	mctx->byte_count += len;
+	do {
+		if (avail > len) {
+			memcpy((char *) mctx->block + (sizeof(mctx->block) - avail), data, len);
+			break;
+		}
+
+		memcpy((char *) mctx->block + (sizeof(mctx->block) - avail), data, avail);
+
+		md5_transform_helper(mctx);
+		data += avail;
+		len -= avail;
+
+		while (len >= sizeof(mctx->block)) {
+			memcpy(mctx->block, data, sizeof(mctx->block));
+			md5_transform_helper(mctx);
+			data += sizeof(mctx->block);
+			len -= sizeof(mctx->block);
+		}
+
+		memcpy(mctx->block, data, len);
+	} while(0);
+
+	{
+		const unsigned int offset = mctx->byte_count & 0x3f;
+		char *p = (char *) mctx->block + offset;
+		int padding = 56 - (offset + 1);
+
+		*p++ = 0x80;
+		if (padding < 0) {
+			memset(p, 0x00, padding + sizeof(u64));
+			md5_transform_helper(mctx);
+			p = (char *) mctx->block;
+			padding = 56;
+		}
+
+		memset(p, 0, padding);
+		mctx->block[14] = mctx->byte_count << 3;
+		mctx->block[15] = mctx->byte_count >> 29;
+		le32_to_cpu_array(mctx->block, (sizeof(mctx->block) - sizeof(u64)) / sizeof(u32));
+		md5_transform(mctx->hash, mctx->block);
+		cpu_to_le32_array(mctx->hash, sizeof(mctx->hash) / sizeof(u32));
+		memcpy(out, mctx->hash, sizeof(mctx->hash));
+	}
+
+	return 0;
+}
+
+EXPORT_SYMBOL(_md5sum);
+#endif
+/* AirTies End */
 
 static int md5_update(struct shash_desc *desc, const u8 *data, unsigned int len)
 {

@@ -370,6 +370,10 @@ extern enum system_states {
 
 extern void dump_stack(void) __cold;
 
+/* AirTies Start | mtd dependency */
+extern void print_stack(void) __cold;
+/* AirTies End */
+
 enum {
 	DUMP_PREFIX_NONE,
 	DUMP_PREFIX_ADDRESS,

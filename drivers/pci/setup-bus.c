@@ -77,7 +77,14 @@ static void __dev_sort_resources(struct pci_dev *dev,
 	u16 class = dev->class >> 8;
 
 	/* Don't touch classless devices or host bridges or ioapics.  */
-	if (class == PCI_CLASS_NOT_DEFINED || class == PCI_CLASS_BRIDGE_HOST)
+	if (
+/* AirTies Start | Airties add moca feature */
+#ifndef CONFIG_MOCA
+		class == PCI_CLASS_NOT_DEFINED ||
+#endif /* CONFIG_MOCA */
+/* AirTies End */
+		class == PCI_CLASS_BRIDGE_HOST
+	   )
 		return;
 
 	/* Don't touch ioapic devices already enabled by firmware */
@@ -348,9 +355,6 @@ static void pci_bridge_check_ranges(struct pci_bus *bus)
  	}
  	if (io)
 		b_res[0].flags |= IORESOURCE_IO;
-	/*  DECchip 21050 pass 2 errata: the bridge may miss an address
-	    disconnect boundary by one PCI data phase.
-	    Workaround: do not use prefetching on this device. */
 	if (bridge->vendor == PCI_VENDOR_ID_DEC && bridge->device == 0x0001)
 		return;
 	pci_read_config_dword(bridge, PCI_PREF_MEMORY_BASE, &pmem);

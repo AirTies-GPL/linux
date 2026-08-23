@@ -700,7 +700,6 @@ Retry_Sense:
 
 		scsi_eh_prep_cmnd(srb, &ses, NULL, 0, sense_size);
 
-		/* FIXME: we must do the protocol translation here */
 		if (us->subclass == US_SC_RBC || us->subclass == US_SC_SCSI ||
 				us->subclass == US_SC_CYP_ATACB)
 			srb->cmd_len = 6;

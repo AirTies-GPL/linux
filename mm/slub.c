@@ -1,3 +1,4 @@
+/* Modified by Broadcom Corp. Portions Copyright (c) Broadcom Corp, 2012. */
 /*
  * SLUB: A slab allocator that limits cache line use instead of queuing
  * objects in per cpu and per node lists.
@@ -27,6 +28,18 @@
 #include <linux/memory.h>
 #include <linux/math64.h>
 #include <linux/fault-inject.h>
+
+#include <typedefs.h>
+#include <bcmdefs.h>
+
+/* AirTies Start */
+#include <linux/sched.h>
+#include <linux/kdb.h>
+#include <linux/kgdb.h>
+#include <linux/kdebug.h>
+
+extern void task_mem(struct seq_file *m, struct mm_struct *mm);
+/* AirTies End */
 
 /*
  * Lock order:
@@ -1602,7 +1615,7 @@ slab_out_of_memory(struct kmem_cache *s, gfp_t gfpflags, int nid)
  * we need to allocate a new slab. This is the slowest path since it involves
  * a call to the page allocator and the setup of a new slab.
  */
-static void *__slab_alloc(struct kmem_cache *s, gfp_t gfpflags, int node,
+static void * BCMFASTPATH_HOST __slab_alloc(struct kmem_cache *s, gfp_t gfpflags, int node,
 			  unsigned long addr, struct kmem_cache_cpu *c)
 {
 	void **object;
@@ -1694,9 +1707,10 @@ static __always_inline void *slab_alloc(struct kmem_cache *s,
 	void **object;
 	struct kmem_cache_cpu *c;
 	unsigned long flags;
-
+/* AirTies Start */
+	struct kmem_cache_node *n = get_node(s, node);
+/* AirTies End */
 	gfpflags &= gfp_allowed_mask;
-
 	lockdep_trace_alloc(gfpflags);
 	might_sleep_if(gfpflags & __GFP_WAIT);
 
@@ -1704,16 +1718,21 @@ static __always_inline void *slab_alloc(struct kmem_cache *s,
 		return NULL;
 
 	local_irq_save(flags);
+/* AirTies Start */
+	spin_lock(&n->list_lock);
 	c = __this_cpu_ptr(s->cpu_slab);
 	object = c->freelist;
-	if (unlikely(!object || !node_match(c, node)))
 
+	if (unlikely(!object || !node_match(c, node))) {
+		spin_unlock(&n->list_lock);
 		object = __slab_alloc(s, gfpflags, node, addr, c);
-
-	else {
+	} else {
 		c->freelist = get_freepointer(s, object);
+		spin_unlock(&n->list_lock);
+/* AirTies End */
 		stat(s, ALLOC_FASTPATH);
 	}
+
 	local_irq_restore(flags);
 
 	if (unlikely(gfpflags & __GFP_ZERO) && object)
@@ -1725,7 +1744,7 @@ static __always_inline void *slab_alloc(struct kmem_cache *s,
 	return object;
 }
 
-void *kmem_cache_alloc(struct kmem_cache *s, gfp_t gfpflags)
+void * BCMFASTPATH_HOST kmem_cache_alloc(struct kmem_cache *s, gfp_t gfpflags)
 {
 	void *ret = slab_alloc(s, gfpflags, NUMA_NO_NODE, _RET_IP_);
 
@@ -1774,7 +1793,7 @@ EXPORT_SYMBOL(kmem_cache_alloc_node_notrace);
  * lock and free the item. If there is no additional partial page
  * handling required then we can return immediately.
  */
-static void __slab_free(struct kmem_cache *s, struct page *page,
+static void BCMFASTPATH_HOST __slab_free(struct kmem_cache *s, struct page *page,
 			void *x, unsigned long addr)
 {
 	void *prior;
@@ -1867,7 +1886,7 @@ static __always_inline void slab_free(struct kmem_cache *s,
 	local_irq_restore(flags);
 }
 
-void kmem_cache_free(struct kmem_cache *s, void *x)
+void BCMFASTPATH_HOST kmem_cache_free(struct kmem_cache *s, void *x)
 {
 	struct page *page;
 
@@ -2818,7 +2837,7 @@ size_t ksize(const void *object)
 }
 EXPORT_SYMBOL(ksize);
 
-void kfree(const void *x)
+void BCMFASTPATH_HOST kfree(const void *x)
 {
 	struct page *page;
 	void *object = (void *)x;
@@ -2984,11 +3003,6 @@ static int slab_mem_going_online_callback(void *arg)
 	 */
 	down_read(&slub_lock);
 	list_for_each_entry(s, &slab_caches, list) {
-		/*
-		 * XXX: kmem_cache_alloc_node will fallback to other nodes
-		 *      since memory is not yet available from the node that
-		 *      is brought up.
-		 */
 		n = kmem_cache_alloc(kmalloc_caches, GFP_KERNEL);
 		if (!n) {
 			ret = -ENOMEM;
@@ -3297,7 +3311,7 @@ static struct notifier_block __cpuinitdata slab_notifier = {
 
 #endif
 
-void *__kmalloc_track_caller(size_t size, gfp_t gfpflags, unsigned long caller)
+void * BCMFASTPATH_HOST __kmalloc_track_caller(size_t size, gfp_t gfpflags, unsigned long caller)
 {
 	struct kmem_cache *s;
 	void *ret;
@@ -4585,15 +4599,26 @@ __initcall(slab_sysfs_init);
  * The /proc/slabinfo ABI
  */
 #ifdef CONFIG_SLABINFO
+/* AirTies Start | if no seq input just print (for implicit slabinfo logging */
 static void print_slabinfo_header(struct seq_file *m)
 {
-	seq_puts(m, "slabinfo - version: 2.1\n");
-	seq_puts(m, "# name            <active_objs> <num_objs> <objsize> "
-		 "<objperslab> <pagesperslab>");
-	seq_puts(m, " : tunables <limit> <batchcount> <sharedfactor>");
-	seq_puts(m, " : slabdata <active_slabs> <num_slabs> <sharedavail>");
-	seq_putc(m, '\n');
+	if (m) {
+		seq_puts(m, "slabinfo - version: 2.1\n");
+		seq_puts(m, "# name            <active_objs> <num_objs> <objsize> "
+			 "<objperslab> <pagesperslab>");
+		seq_puts(m, " : tunables <limit> <batchcount> <sharedfactor>");
+		seq_puts(m, " : slabdata <active_slabs> <num_slabs> <sharedavail>");
+		seq_putc(m, '\n');
+	} else {
+		printk("slabinfo - version: 2.1\n");
+		printk("# name            <active_objs> <num_objs> <objsize> "
+			 "<objperslab> <pagesperslab>");
+		printk(" : tunables <limit> <batchcount> <sharedfactor>");
+		printk(" : slabdata <active_slabs> <num_slabs> <sharedavail>");
+		printk("\n");
+	}
 }
+/* AirTies End */
 
 static void *s_start(struct seq_file *m, loff_t *pos)
 {
@@ -4610,6 +4635,149 @@ static void *s_next(struct seq_file *m, void *p, loff_t *pos)
 {
 	return seq_list_next(p, &slab_caches, pos);
 }
+
+/* AirTies Start */
+static void air_dump_buddyinfo(void)
+{
+	int i;
+	int j;
+	struct zone* pzone;
+	unsigned long flags;
+	struct pglist_data* node_0 = NODE_DATA(0);
+
+	if (node_0 == NULL) {
+		return;
+	}
+
+	printk("\n*** air dump buddy info ***\n");
+
+	for (i = 0; i < MAX_NR_ZONES; ++i) {
+		pzone = &node_0->node_zones[i];
+		if (pzone == NULL) {
+			continue;
+		}
+		printk("Node 0 Zone %s", pzone->name);
+
+		if (pzone->free_area != NULL) {
+			unsigned long zone_free[MAX_ORDER] = { 0 };
+			spin_lock_irqsave(&pzone->lock, flags);	
+			for (j = 0; j < MAX_ORDER; ++j) {
+				zone_free[j] = pzone->free_area[j].nr_free;
+			}
+			spin_unlock_irqrestore(&pzone->lock, flags);
+
+			for (j = 0; j < MAX_ORDER; ++j)
+				printk("%5lu", zone_free[j]);
+			printk("\n");
+		}
+	}
+}
+
+extern struct list_head *kdb_modules;
+
+static void air_dump_modulesinfo(void)
+{
+	struct module *mod;
+
+	printk("\n*** air dump modules info ***\n");
+	printk("Module                  Size  modstruct     Used by\n");
+	list_for_each_entry(mod, kdb_modules, list) {
+		printk("%-20s%8u  0x%p ", mod->name,
+			   mod->core_size, (void *)mod);
+#ifdef CONFIG_MODULE_UNLOAD
+		printk("%4d ", module_refcount(mod));
+#endif
+		if (mod->state == MODULE_STATE_GOING)
+			printk(" (Unloading)");
+		else if (mod->state == MODULE_STATE_COMING)
+			printk(" (Loading)");
+		else
+			printk(" (Live)");
+
+		printk(" 0x%p", mod->module_core);
+
+#ifdef CONFIG_MODULE_UNLOAD
+		{
+			struct module_use *use;
+			printk(" [ ");
+			list_for_each_entry(use, &mod->source_list, source_list)
+				printk("%s ", use->target->name);
+			printk("]\n");
+		}
+#endif
+	}
+}
+
+static void air_dump_slabinfo(void)
+{
+	int node;
+	struct kmem_cache *s;
+	struct kmem_cache_node *n;
+
+	printk("\n*** air dump slab info ***\n");
+	print_slabinfo_header(NULL);
+
+	down_read(&slub_lock);
+	list_for_each_entry(s, &slab_caches, list) {
+		unsigned long nr_partials = 0;
+		unsigned long nr_slabs = 0;
+		unsigned long nr_inuse = 0;
+		unsigned long nr_objs = 0;
+		unsigned long nr_free = 0;
+
+		for_each_online_node(node) {
+			n = get_node(s, node);
+
+			if (n) {
+				nr_partials += n->nr_partial;
+				nr_slabs += atomic_long_read(&n->nr_slabs);
+				nr_objs += atomic_long_read(&n->total_objects);
+				nr_free += count_partial(n, count_free);
+			}
+		}
+
+		nr_inuse = nr_objs - nr_free;
+
+		printk("%-17s %6lu %6lu %6u %4u %4d",
+				s->name, 
+				nr_inuse,
+				nr_objs, 
+				s->size, oo_objects(s->oo),
+				(1 << oo_order(s->oo)));
+		printk(" : tunables %4u %4u %4u", 0, 0, 0);
+		printk(" : slabdata %6lu %6lu %6lu", nr_slabs, nr_slabs, 0UL);
+		printk("\n");
+	}
+	up_read(&slub_lock);
+}
+
+void air_dump_mem_info(void)
+{
+	printk("*** air slab, buddy and module infos ***\n");
+	air_dump_buddyinfo();
+	air_dump_modulesinfo();
+	air_dump_slabinfo();
+}
+
+void air_dump_tasks_info(void)
+{
+	struct mm_struct *mm = NULL;
+	struct task_struct *task = NULL;
+
+	printk("*** air tasks info ***\n");
+
+	read_lock(&tasklist_lock);
+	for_each_process(task) {
+		mm = (in_atomic() ? task->mm : get_task_mm(task));
+		if (mm) {
+			printk("PID: %d | PNAME: %s | STATE: %ld\n", task->pid, task->comm, task->state);
+			task_mem(NULL, mm);
+			printk("\n");
+		}
+	}
+	read_unlock(&tasklist_lock);
+}
+/* AirTies End */
 
 static void s_stop(struct seq_file *m, void *p)
 {

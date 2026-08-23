@@ -31,6 +31,14 @@
 
 #include "usb.h"
 
+#include <bcmutils.h>
+#include <siutils.h>
+#include <bcmdefs.h>
+#include <bcmdevs.h>
+/* Global SB handle */
+extern si_t *bcm947xx_sih;
+#define sih bcm947xx_sih
+
 /* if we are in debug mode, always announce new devices */
 #ifdef DEBUG
 #ifndef CONFIG_USB_ANNOUNCE_NEW_DEVICES
@@ -83,6 +91,10 @@ struct usb_hub {
 	void			**port_owners;
 };
 
+static inline int hub_is_superspeed(struct usb_device *hdev)
+{
+	return (hdev->descriptor.bDeviceProtocol == 3);
+}
 
 /* Protect struct usb_device->state and ->children members
  * Note: Both are also protected by ->dev.sem, except that ->state can
@@ -173,14 +185,22 @@ static struct usb_hub *hdev_to_hub(struct usb_device *hdev)
 }
 
 /* USB 2.0 spec Section 11.24.4.5 */
-static int get_hub_descriptor(struct usb_device *hdev, void *data, int size)
+static int get_hub_descriptor(struct usb_device *hdev, void *data)
 {
-	int i, ret;
+	int i, ret, size;
+	unsigned dtype;
 
+	if (hub_is_superspeed(hdev)) {
+		dtype = USB_DT_SS_HUB;
+		size = USB_DT_SS_HUB_SIZE;
+	} else {
+		dtype = USB_DT_HUB;
+		size = sizeof(struct usb_hub_descriptor);
+	}
 	for (i = 0; i < 3; i++) {
 		ret = usb_control_msg(hdev, usb_rcvctrlpipe(hdev, 0),
 			USB_REQ_GET_DESCRIPTOR, USB_DIR_IN | USB_RT_HUB,
-			USB_DT_HUB << 8, 0, data, size,
+			dtype << 8, 0, data, size,
 			USB_CTRL_GET_TIMEOUT);
 		if (ret >= (USB_DT_HUB_NONVAR_SIZE + 2))
 			return ret;
@@ -366,6 +386,13 @@ static int hub_port_status(struct usb_hub *hub, int port1,
 	} else {
 		*status = le16_to_cpu(hub->status->port.wPortStatus);
 		*change = le16_to_cpu(hub->status->port.wPortChange);
+		if ((hub->hdev->parent != NULL) &&
+				hub_is_superspeed(hub->hdev)) {
+			u16 tmp = *status & USB_SS_PORT_STAT_MASK;
+			if (*status & USB_SS_PORT_STAT_POWER)
+				tmp |= USB_PORT_STAT_POWER;
+			*status = tmp;
+		}
 		ret = 0;
 	}
 	mutex_unlock(&hub->status_mutex);
@@ -522,7 +549,6 @@ int usb_hub_clear_tt_buffer(struct urb *urb)
 	 */
 	if ((clear = kmalloc (sizeof *clear, GFP_ATOMIC)) == NULL) {
 		dev_err (&udev->dev, "can't save CLEAR_TT_BUFFER state\n");
-		/* FIXME recover somehow ... RESET_TT? */
 		return -ENOMEM;
 	}
 
@@ -608,7 +634,7 @@ static int hub_port_disable(struct usb_hub *hub, int port1, int set_state)
 	if (hdev->children[port1-1] && set_state)
 		usb_set_device_state(hdev->children[port1-1],
 				USB_STATE_NOTATTACHED);
-	if (!hub->error)
+	if (!hub->error && !((hdev->parent != NULL) && hub_is_superspeed(hdev)))
 		ret = clear_port_feature(hdev, port1, USB_PORT_FEAT_ENABLE);
 	if (ret)
 		dev_err(hub->intfdev, "cannot disable port %d (err = %d)\n",
@@ -626,14 +652,6 @@ static void hub_port_logical_disconnect(struct usb_hub *hub, int port1)
 	dev_dbg(hub->intfdev, "logical disconnect on port %d\n", port1);
 	hub_port_disable(hub, port1, 1);
 
-	/* FIXME let caller ask to power down the port:
-	 *  - some devices won't enumerate without a VBUS power cycle
-	 *  - SRP saves power that way
-	 *  - ... new call, TBD ...
-	 * That's easy if this hub can switch power per-port, and
-	 * khubd reactivates the port later (timer, SRP, etc).
-	 * Powerdown must be optional, because of reset/DFU.
-	 */
 
 	set_bit(port1, hub->change_bits);
  	kick_khubd(hub);
@@ -766,13 +784,6 @@ static void hub_activate(struct usb_hub *hub, enum hub_activation_type type)
 				!(portstatus & USB_PORT_STAT_CONNECTION) ||
 				!udev ||
 				udev->state == USB_STATE_NOTATTACHED)) {
-			/*
-			 * USB3 protocol ports will automatically transition
-			 * to Enabled state when detect an USB3.0 device attach.
-			 * Do not disable USB3 protocol ports.
-			 * FIXME: USB3 root hub and external hubs are treated
-			 * differently here.
-			 */
 			if (hdev->descriptor.bDeviceProtocol != 3 ||
 			    (!hdev->parent &&
 			     !(portstatus & USB_PORT_STAT_SUPER_SPEED))) {
@@ -792,6 +803,11 @@ static void hub_activate(struct usb_hub *hub, enum hub_activation_type type)
 			need_debounce_delay = true;
 			clear_port_feature(hub->hdev, port1,
 					USB_PORT_FEAT_C_ENABLE);
+		}
+		if (portchange & USB_PORT_STAT_C_LINK_STATE) {
+			need_debounce_delay = true;
+			clear_port_feature(hub->hdev, port1,
+					USB_PORT_FEAT_C_PORT_LINK_STATE);
 		}
 
 		/* We can forget about a "removed" device when there's a
@@ -962,12 +978,21 @@ static int hub_configure(struct usb_hub *hub,
 		goto fail;
 	}
 
+	if (hub_is_superspeed(hdev) && (hdev->parent != NULL)) {
+		ret = usb_control_msg(hdev, usb_sndctrlpipe(hdev, 0),
+				HUB_SET_DEPTH, USB_RT_HUB,
+				hdev->level - 1, 0, NULL, 0,
+				USB_CTRL_SET_TIMEOUT);
+		if (ret < 0) {
+			message = "can't set hub depth";
+			goto fail;
+		}
+	}
 	/* Request the entire hub descriptor.
 	 * hub->descriptor can handle USB_MAXCHILDREN ports,
 	 * but the hub can/will return fewer bytes here.
 	 */
-	ret = get_hub_descriptor(hdev, hub->descriptor,
-			sizeof(*hub->descriptor));
+	ret = get_hub_descriptor(hdev, hub->descriptor);
 	if (ret < 0) {
 		message = "can't read hub descriptor";
 		goto fail;
@@ -989,12 +1014,13 @@ static int hub_configure(struct usb_hub *hub,
 
 	wHubCharacteristics = le16_to_cpu(hub->descriptor->wHubCharacteristics);
 
-	if (wHubCharacteristics & HUB_CHAR_COMPOUND) {
+	if ((wHubCharacteristics & HUB_CHAR_COMPOUND) &&
+			!(hub_is_superspeed(hdev))) {
 		int	i;
 		char	portstr [USB_MAXCHILDREN + 1];
 
 		for (i = 0; i < hdev->maxchild; i++)
-			portstr[i] = hub->descriptor->DeviceRemovable
+			portstr[i] = hub->descriptor->u.hs.DeviceRemovable
 				    [((i + 1) / 8)] & (1 << ((i + 1) % 8))
 				? 'F' : 'R';
 		portstr[hdev->maxchild] = 0;
@@ -1127,8 +1153,6 @@ static int hub_configure(struct usb_hub *hub,
 			hub->mA_per_port = 100;		/* 7.2.1.1 */
 		}
 	} else {	/* Self-powered external hub */
-		/* FIXME: What about battery-powered external hubs that
-		 * provide less current per port? */
 		hub->mA_per_port = 500;
 	}
 	if (hub->mA_per_port < 500)
@@ -1670,12 +1694,6 @@ static inline void announce_device(struct usb_device *udev) { }
 #include "otg_whitelist.h"
 #endif
 
-/**
- * usb_enumerate_device_otg - FIXME (usbcore-internal)
- * @udev: newly addressed device (in ADDRESS state)
- *
- * Finish enumeration for On-The-Go devices
- */
 static int usb_enumerate_device_otg(struct usb_device *udev)
 {
 	int err = 0;
@@ -1746,18 +1764,6 @@ fail:
 }
 
 
-/**
- * usb_enumerate_device - Read device configs/intfs/otg (usbcore-internal)
- * @udev: newly addressed device (in ADDRESS state)
- *
- * This is only called by usb_new_device() and usb_authorize_device()
- * and FIXME -- all comments that apply to them apply here wrt to
- * environment.
- *
- * If the device is WUSB and not authorized, we don't attempt to read
- * the string descriptors, as they will be errored out by the device
- * until it has been authorized.
- */
 static int usb_enumerate_device(struct usb_device *udev)
 {
 	int err;
@@ -1990,21 +1996,23 @@ static int hub_port_wait_reset(struct usb_hub *hub, int port1,
 		ret = hub_port_status(hub, port1, &portstatus, &portchange);
 		if (ret < 0)
 			return ret;
+		if ((!BCM53573_CHIP(sih->chip)) ||
+			(CHIPREV(sih->chiprev) != 0) || (port1 != 1)) {
+			/* Device went away? */
+			if (!(portstatus & USB_PORT_STAT_CONNECTION))
+				return -ENOTCONN;
 
-		/* Device went away? */
-		if (!(portstatus & USB_PORT_STAT_CONNECTION))
-			return -ENOTCONN;
+			/* bomb out completely if the connection bounced */
+			if ((portchange & USB_PORT_STAT_C_CONNECTION))
+				return -ENOTCONN;
 
-		/* bomb out completely if the connection bounced */
-		if ((portchange & USB_PORT_STAT_C_CONNECTION))
-			return -ENOTCONN;
-
+		}
 		/* if we`ve finished resetting, then break out of the loop */
 		if (!(portstatus & USB_PORT_STAT_RESET) &&
 		    (portstatus & USB_PORT_STAT_ENABLE)) {
 			if (hub_is_wusb(hub))
 				udev->speed = USB_SPEED_WIRELESS;
-			else if (portstatus & USB_PORT_STAT_SUPER_SPEED)
+			else if (hub_is_superspeed(hub->hdev))
 				udev->speed = USB_SPEED_SUPER;
 			else if (portstatus & USB_PORT_STAT_HIGH_SPEED)
 				udev->speed = USB_SPEED_HIGH;
@@ -2053,6 +2061,12 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 				dev_dbg(hub->intfdev,
 						"port_wait_reset: err = %d\n",
 						status);
+
+			if (((BCM53573_CHIP(sih->chip)) &&
+				(CHIPREV(sih->chiprev) == 0)) && (status != 0) && (port1 == 1)) {
+				status = 0;
+			}
+
 		}
 
 		/* return on disconnect or reset */
@@ -2074,7 +2088,6 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 		case -ENODEV:
 			clear_port_feature(hub->hdev,
 				port1, USB_PORT_FEAT_C_RESET);
-			/* FIXME need disconnect() for NOTATTACHED device */
 			usb_set_device_state(udev, status
 					? USB_STATE_NOTATTACHED
 					: USB_STATE_DEFAULT);
@@ -2676,7 +2689,19 @@ hub_port_init (struct usb_hub *hub, struct usb_device *udev, int port1,
 		usb_set_device_state(udev, USB_STATE_DEFAULT);
 	} else {
 		/* Reset the device; full speed may morph to high speed */
-		/* FIXME a USB 2.0 device may morph into SuperSpeed on reset. */
+		if ((BCM53573_CHIP(sih->chip)) &&
+			(CHIPREV(sih->chiprev) == 0) && (port1 == 1)) {
+			u32 portsc = 0;
+			void __iomem *ehci_base;
+
+			ehci_base = (void *)REG_MAP(0x18004000, 4096);
+			portsc = readl(ehci_base + 0x54);
+			writel((portsc & 0xffffefff), ehci_base + 0x54);
+			portsc = readl(ehci_base + 0x54);
+			writel((portsc | 0x1000), ehci_base + 0x54);
+			portsc = readl(ehci_base + 0x54);
+			REG_UNMAP(ehci_base);
+		}
 		retval = hub_port_reset(hub, port1, udev, delay);
 		if (retval < 0)		/* error or disconnect */
 			goto fail;
@@ -2810,7 +2835,19 @@ hub_port_init (struct usb_hub *hub, struct usb_device *udev, int port1,
 			udev->descriptor.bMaxPacketSize0 =
 					buf->bMaxPacketSize0;
 			kfree(buf);
+			if ((BCM53573_CHIP(sih->chip)) &&
+				(CHIPREV(sih->chiprev) == 0) && (port1 == 1)) {
+				u32 portsc = 0;
+				void __iomem *ehci_base;
 
+				ehci_base = (void *)REG_MAP(0x18004000, 4096);
+				portsc = readl(ehci_base + 0x54);
+				writel((portsc & 0xffffefff), ehci_base + 0x54);
+				portsc = readl(ehci_base + 0x54);
+				writel((portsc | 0x1000), ehci_base + 0x54);
+				portsc = readl(ehci_base + 0x54);
+				REG_UNMAP(ehci_base);
+			}
 			retval = hub_port_reset(hub, port1, udev, delay);
 			if (retval < 0)		/* error or disconnect */
 				goto fail;
@@ -3064,6 +3101,14 @@ static void hub_port_connect_change(struct usb_hub *hub, int port1,
 	if (portchange & (USB_PORT_STAT_C_CONNECTION |
 				USB_PORT_STAT_C_ENABLE)) {
 		status = hub_port_debounce(hub, port1);
+
+	if ((BCM53573_CHIP(sih->chip)) && (CHIPREV(sih->chiprev) == 0)) {
+		if (((status & USB_PORT_STAT_CONNECTION) != USB_PORT_STAT_CONNECTION) &&
+			(port1 == 1)) {
+			status |= USB_PORT_STAT_CONNECTION | USB_PORT_STAT_HIGH_SPEED;
+		}
+	}
+
 		if (status < 0) {
 			if (printk_ratelimit())
 				dev_err(hub_dev, "connect-debounce failed, "
@@ -3108,14 +3153,6 @@ static void hub_port_connect_change(struct usb_hub *hub, int port1,
 		udev->level = hdev->level + 1;
 		udev->wusb = hub_is_wusb(hub);
 
-		/*
-		 * USB 3.0 devices are reset automatically before the connect
-		 * port status change appears, and the root hub port status
-		 * shows the correct speed.  We also get port change
-		 * notifications for USB 3.0 devices from the USB 3.0 portion of
-		 * an external USB 3.0 hub, but this isn't handled correctly yet
-		 * FIXME.
-		 */
 
 		if (!(hcd->driver->flags & HCD_USB3))
 			udev->speed = USB_SPEED_UNKNOWN;
@@ -3416,6 +3453,25 @@ static void hub_events(void)
 				clear_port_feature(hdev, i,
 					USB_PORT_FEAT_C_RESET);
 			}
+			if ((portchange & USB_PORT_STAT_C_BH_RESET) &&
+					hub_is_superspeed(hub->hdev)) {
+				dev_dbg(hub_dev,
+					"warm reset change on port %d\n",
+					i);
+				clear_port_feature(hdev, i,
+					USB_PORT_FEAT_C_BH_PORT_RESET);
+			}
+			if (portchange & USB_PORT_STAT_C_LINK_STATE) {
+				clear_port_feature(hub->hdev, i,
+						USB_PORT_FEAT_C_PORT_LINK_STATE);
+			}
+			if (portchange & USB_PORT_STAT_C_CONFIG_ERROR) {
+				dev_warn(hub_dev,
+					"config error on port %d\n",
+					i);
+				clear_port_feature(hub->hdev, i,
+						USB_PORT_FEAT_C_PORT_CONFIG_ERROR);
+			}
 
 			if (connect_change)
 				hub_port_connect_change(hub, i,
@@ -3432,7 +3488,6 @@ static void hub_events(void)
 				dev_dbg (hub_dev, "power change\n");
 				clear_hub_feature(hdev, C_HUB_LOCAL_POWER);
 				if (hubstatus & HUB_STATUS_LOCAL_POWER)
-					/* FIXME: Is this always true? */
 					hub->limited_power = 1;
 				else
 					hub->limited_power = 0;
@@ -3510,6 +3565,10 @@ int usb_hub_init(void)
 		printk(KERN_ERR "%s: can't register hub driver\n",
 			usbcore_name);
 		return -1;
+	}
+
+	if (BCM53573_CHIP(sih->chip) && (CHIPREV(sih->chiprev) == 0)) {
+		use_both_schemes = 3;
 	}
 
 	khubd_task = kthread_run(hub_thread, NULL, "khubd");

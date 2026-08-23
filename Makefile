@@ -188,7 +188,9 @@ SUBARCH := $(shell uname -m | sed -e s/i.86/i386/ -e s/sun4u/sparc64/ \
 # Default value for CROSS_COMPILE is not to prefix executables
 # Note: Some architectures assign CROSS_COMPILE in their arch/*/Makefile
 export KBUILD_BUILDHOST := $(SUBARCH)
-ARCH		?= $(SUBARCH)
+# AirTies Start
+ARCH		?= arm
+# AirTies End
 CROSS_COMPILE	?= $(CONFIG_CROSS_COMPILE:"%"=%)
 
 # Architecture as present in compile.h
@@ -345,7 +347,7 @@ LINUXINCLUDE    := -I$(srctree)/arch/$(hdr-arch)/include -Iinclude \
                    $(if $(KBUILD_SRC), -I$(srctree)/include) \
                    -include include/generated/autoconf.h
 
-KBUILD_CPPFLAGS := -D__KERNEL__
+KBUILD_CPPFLAGS := -D__KERNEL__ -DFW_BUILD_VERSION=\"$(FIRMWARE_BUILD_VERSION)\"
 
 KBUILD_CFLAGS   := -Wall -Wundef -Wstrict-prototypes -Wno-trigraphs \
 		   -fno-strict-aliasing -fno-common \
@@ -358,6 +360,33 @@ KBUILD_AFLAGS   := -D__ASSEMBLY__
 KBUILD_AFLAGS_MODULE  := -DMODULE
 KBUILD_CFLAGS_MODULE  := -DMODULE
 KBUILD_LDFLAGS_MODULE := -T $(srctree)/scripts/module-common.lds
+
+# Broadcom source tree
+# Airties Start
+export SRCBASE ?= ../..
+KBUILD_CFLAGS += -I$(SRCBASE)/include
+# This information is passed from the main Makefile in the Ref BSP
+# when building the firmware.
+# All WLAN Components: bcmwifi, clm, lwip, ppr, rel_mcast
+#WLAN_ComponentsInUse := bcmwifi clm ppr
+#include ../../brcm-ap/$(BCMPATH)/makefiles/WLAN_Common.mk
+#
+# The above configuration does not work when compiling modules without
+# changing their makefiles, which may be good or not. It's not that big,
+# so were provided here as hardcoded
+CONFIG_brcm-ap_PATH ?= $(BCMPATH)
+KBUILD_CFLAGS += -I../../brcm-ap/$(CONFIG_brcm-ap_PATH)/shared/bcmwifi/include
+KBUILD_CFLAGS += -I../../brcm-ap/$(CONFIG_brcm-ap_PATH)/wl/clm/include
+KBUILD_CFLAGS += -I../../brcm-ap/$(CONFIG_brcm-ap_PATH)/wl/ppr/include
+KBUILD_CFLAGS += -I$(SRCBASE)/common/include
+# Airties End
+KBUILD_CFLAGS += $(WLAN_ComponentIncPath)
+KBUILD_CFLAGS += $(WLAN_StdIncPathA)
+KBUILD_CFLAGS += -I$(SRCBASE)/common/include
+KBUILD_AFLAGS += -I$(SRCBASE)/include
+KBUILD_AFLAGS += -I$(SRCBASE)/common/include
+KBUILD_CFLAGS += -DBCMDRIVER -Dlinux
+
 
 # Read KERNELRELEASE from include/config/kernel.release (if it exists)
 KERNELRELEASE = $(shell cat include/config/kernel.release 2> /dev/null)
@@ -534,6 +563,53 @@ endif # $(dot-config)
 # Defaults to vmlinux, but the arch makefile usually adds further targets
 all: vmlinux
 
+# Broadcom features compile options
+
+ifneq ($(CONFIG_DHDAP),)
+KBUILD_CFLAGS += -DDHDAP
+endif
+
+ifneq ($(CONFIG_BCM_CTF),)
+KBUILD_CFLAGS += -DHNDCTF -DCTFPOOL -DCTFMAP -DPKTC -DCTF_PPPOE
+ifneq ($(CONFIG_WL_USBAP),)
+KBUILD_CFLAGS += -DCTFPOOL_SPINLOCK
+endif
+ifneq ($(CONFIG_IPV6),)
+KBUILD_CFLAGS += -DCTF_IPV6
+endif
+endif
+
+# Airties Start
+#ifneq ($(CONFIG_PROXYARP),)
+#KBUILD_CFLAGS += -DPROXYARP
+#endif
+# Airties End
+
+ifneq ($(CONFIG_BCM_GMAC3),)
+KBUILD_CFLAGS += -DBCM_GMAC3
+endif
+
+ifneq ($(CONFIG_BCM_DHDHDR),)
+KBUILD_CFLAGS += -DBCM_DHDHDR
+endif
+
+ifneq ($(CONFIG_BCM_FA),)
+KBUILD_CFLAGS += -DBCMFA
+endif
+
+ifneq ($(CONFIG_BCM47XX),)
+KBUILD_CFLAGS += -DBCM47XX
+KBUILD_AFLAGS += -DBCM47XX
+endif
+
+ifneq ($(CONFIG_CR4_OFFLOAD),)
+KBUILD_CFLAGS += -DWLOFFLD
+endif
+
+ifneq ($(CONFIG_MTD_BCMCONF_PARTS),)
+KBUILD_CFLAGS += -DBCMCONFMTD
+endif
+
 ifdef CONFIG_CC_OPTIMIZE_FOR_SIZE
 KBUILD_CFLAGS	+= -Os
 else
@@ -554,7 +630,11 @@ endif
 ifdef CONFIG_FRAME_POINTER
 KBUILD_CFLAGS	+= -fno-omit-frame-pointer -fno-optimize-sibling-calls
 else
-KBUILD_CFLAGS	+= -fomit-frame-pointer
+ifeq ($(CONFIG_BUZZZ_FUNC),y)
+KBUILD_CFLAGS   += -fno-omit-frame-pointer
+else
+KBUILD_CFLAGS   += -fomit-frame-pointer
+endif # CONFIG_BUZZZ_FUNC
 endif
 
 ifdef CONFIG_DEBUG_INFO
@@ -573,6 +653,10 @@ endif
 # We trigger additional mismatches with less inlining
 ifdef CONFIG_DEBUG_SECTION_MISMATCH
 KBUILD_CFLAGS += $(call cc-option, -fno-inline-functions-called-once)
+endif
+
+ifneq ($(CONFIG_BMOCA),)
+KBUILD_CFLAGS += -DBCM_BMOCA
 endif
 
 # arch Makefile may override CC so keep this after arch Makefile is included
@@ -646,6 +730,9 @@ export MODLIB
 #  the default option --strip-debug will be used.  Otherwise,
 #  INSTALL_MOD_STRIP will used as the options to the strip command.
 
+ifeq ($(CONFIG_BUZZZ_FUNC),y)
+mod_strip_cmd = $(STRIP) --strip-debug
+else
 ifdef INSTALL_MOD_STRIP
 ifeq ($(INSTALL_MOD_STRIP),1)
 mod_strip_cmd = $(STRIP) --strip-debug
@@ -655,6 +742,7 @@ endif # INSTALL_MOD_STRIP=1
 else
 mod_strip_cmd = true
 endif # INSTALL_MOD_STRIP
+endif # CONFIG_BUZZZ_FUNC
 export mod_strip_cmd
 
 
@@ -1033,13 +1121,29 @@ all: modules
 #	duplicate lines in modules.order files.  Those are removed
 #	using awk while concatenating to the final file.
 
+# AirTies Start
+define STRIP_DEBUG_SYMBOLS
+        @dbgsymf=$(basename $(1))_dbgsym$(suffix $(1)); \
+        if [ ! -e "$${dbgsymf}" -o "$(1)" -nt "$${dbgsymf}" ]; then \
+           echo "#- $0"; \
+           ls -ln $1 | awk '{printf "Orig size: %10d bytes, %s\n",$$5,$$NF}'; \
+           cp -p -v $1 $$dbgsymf; $(STRIP) -d $(1); touch $$dbgsymf; \
+           ls -ln $1 | awk '{printf "Strip size: %10d bytes, %s\n",$$5,$$NF}'; \
+        fi
+endef
+# AirTies End
+
 PHONY += modules
 modules: $(vmlinux-dirs) $(if $(KBUILD_BUILTIN),vmlinux) modules.builtin
 	$(Q)$(AWK) '!x[$$0]++' $(vmlinux-dirs:%=$(objtree)/%/modules.order) > $(objtree)/modules.order
 	@$(kecho) '  Building modules, stage 2.';
 	$(Q)$(MAKE) -f $(srctree)/scripts/Makefile.modpost
 	$(Q)$(MAKE) -f $(srctree)/scripts/Makefile.fwinst obj=firmware __fw_modbuild
-
+# AirTies Start
+ifneq ($(CONFIG_BCM_CTF),)
+	$(call STRIP_DEBUG_SYMBOLS,drivers/net/ctf/ctf.ko)
+endif
+# AirTies End
 modules.builtin: $(vmlinux-dirs:%=%/modules.builtin)
 	$(Q)$(AWK) '!x[$$0]++' $^ > $(objtree)/modules.builtin
 
@@ -1463,7 +1567,6 @@ endif
 	$(build)=$(build-dir) $(@:.ko=.o)
 	$(Q)$(MAKE) -f $(srctree)/scripts/Makefile.modpost
 
-# FIXME Should go into a make.lib or something 
 # ===========================================================================
 
 quiet_cmd_rmdirs = $(if $(wildcard $(rm-dirs)),CLEAN   $(wildcard $(rm-dirs)))

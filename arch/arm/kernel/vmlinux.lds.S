@@ -1,3 +1,4 @@
+/* Modified by Broadcom Corp. Portions Copyright (c) Broadcom Corp, 2012. */
 /* ld script to make ARM Linux kernel
  * taken from the i386 version by Russell King
  * Written by Martin Mares <mj@atrey.karlin.mff.cuni.cz>
@@ -84,9 +85,26 @@ SECTIONS
 
 	.text : {			/* Real text segment		*/
 		_text = .;		/* Text and read-only data	*/
+/* AirTies Start */
+ #ifdef CONFIG_AIR_BAL
+        /* Airties changed code. BEGIN */
+		ALIGN_FUNCTION();
+		*(.text.airties) /* magic number is marked for air-bal to detect segment */
+		/* Airties: bootloader params will be placed to the start of the text section */
+		_bootloader_params = .; 
+		. = . + 4088 ; /* Airties: reserve 4k -8bytes  space for bootloader params */
+		_boot_config = .;
+		. = . + 131072 ; /* Airties : reserve 128kbyte for bootloader environment ro*/
+		_boot_config_end = .;
+		/*end*/
+#endif
+/* AirTies End */
 			__exception_text_start = .;
 			*(.exception.text)
 			__exception_text_end = .;
+/* AirTies Start */
+			IRQENTRY_TEXT
+/* AirTies End */
 			TEXT_TEXT
 			SCHED_TEXT
 			LOCK_TEXT
@@ -101,6 +119,11 @@ SECTIONS
 			*(.glue_7t)
 		*(.got)			/* Global offset table		*/
 	}
+
+	. = ALIGN(32);
+	__fastpath_begin = .;
+	.text.fastpath : { *(.text.fastpath) }
+	__fastpath_end = .;
 
 	RO_DATA(PAGE_SIZE)
 

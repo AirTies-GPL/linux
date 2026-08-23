@@ -58,13 +58,8 @@
 //      - 10/09/98 DMC Revised Linux version.
 //------------------------------------------------------------------------------
 
-//************
-//* Includes *
-//************
-
 #include <linux/sched.h>
 #include "i2lib.h"
-
 
 //***********************
 //* Function Prototypes *
@@ -96,11 +91,9 @@ unsigned char DBGBuf[0x4000];
 unsigned short I = 0;
 
 static void
-WriteDBGBuf(char *s, unsigned char *src, unsigned short n ) 
+WriteDBGBuf(char *s, unsigned char *src, unsigned short n )
 {
 	char *p = src;
-
-	// XXX: We need a spin lock here if we ever use this again
 
 	while (*s) {	// copy label
 		DBGBuf[I] = *s++;
@@ -967,30 +960,6 @@ i2InputFlush(i2ChanStrPtr pCh)
 // returns -1. Otherwise, returns the number of bytes stripped. Otherwise,
 // returns the number of bytes available in the buffer.
 //******************************************************************************
-#if 0
-static int
-i2InputAvailable(i2ChanStrPtr pCh)
-{
-	int count;
-
-	// Ensure channel structure seems real
-	if ( !i2Validate ( pCh ) ) return -1;
-
-
-	// initialize some accelerators and private copies
-	read_lock_irqsave(&pCh->Ibuf_spinlock, flags);
-	count = pCh->Ibuf_stuff - pCh->Ibuf_strip;
-	read_unlock_irqrestore(&pCh->Ibuf_spinlock, flags);
-
-	// Adjust for buffer wrap
-	if (count < 0)
-	{
-		count += IBUF_SIZE;
-	}
-
-	return count;
-}
-#endif 
 
 //******************************************************************************
 // Function:   i2Output(pCh, pSource, count)

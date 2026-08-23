@@ -211,7 +211,9 @@ void dnotify_flush(struct file *filp, fl_owner_t id)
 /* this conversion is done only at watch creation */
 static __u32 convert_arg(unsigned long arg)
 {
-	__u32 new_mask = FS_EVENT_ON_CHILD;
+/* AirTies Start */
+	__u32 new_mask = FS_EVENT_ON_CHILD | FS_UNMOUNT;
+/* AirTies End */
 
 	if (arg & DN_MULTISHOT)
 		new_mask |= FS_DN_MULTISHOT;

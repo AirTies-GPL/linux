@@ -1,3 +1,4 @@
+/* Modified by Broadcom Corp. Portions Copyright (c) Broadcom Corp, 2012. */
 /*
  *	Forwarding database
  *	Linux ethernet bridge
@@ -24,6 +25,105 @@
 #include <asm/atomic.h>
 #include <asm/unaligned.h>
 #include "br_private.h"
+#ifdef HNDCTF
+#include <linux/if.h>
+#include <linux/if_vlan.h>
+#include <linux/if_ether.h>
+#include <net/arp.h>
+#include <typedefs.h>
+#include <osl.h>
+#include <ctf/hndctf.h>
+#else
+#define BCMFASTPATH_HOST
+#endif	/* HNDCTF */
+
+#ifdef HNDCTF
+
+/* AirTies Start */
+inline bool is_br_ctf_enabled(void)
+{
+	return (!automesh_hacks_enabled);
+}
+/* AirTies End */
+
+static void
+br_brc_init(ctf_brc_t *brc, unsigned char *ea, struct net_device *rxdev, unsigned char *sip)
+{
+	memset(brc, 0, sizeof(ctf_brc_t));
+
+	memcpy(brc->dhost.octet, ea, ETH_ALEN);
+
+        if (rxdev->priv_flags & IFF_802_1Q_VLAN) {
+		brc->txifp = (void *)vlan_dev_real_dev(rxdev);
+		brc->vid = (vlan_dev_vlan_id(rxdev) | vlan_dev_vlan_qos(rxdev));
+		brc->action = ((vlan_dev_vlan_flags(rxdev) & 1) ?
+		                     CTF_ACTION_TAG : CTF_ACTION_UNTAG);
+	} else {
+		brc->txifp = (void *)rxdev;
+		brc->action = CTF_ACTION_UNTAG;
+	}
+
+	if (sip)
+		memcpy(&brc->ip, sip, IPV4_ADDR_LEN);
+
+#ifdef DEBUG
+	printk("mac %02x:%02x:%02x:%02x:%02x:%02x\n",
+	       brc->dhost.octet[0], brc->dhost.octet[1],
+	       brc->dhost.octet[2], brc->dhost.octet[3],
+	       brc->dhost.octet[4], brc->dhost.octet[5]);
+	printk("vid: %d action %x\n", brc->vid, brc->action);
+	printk("txif: %s\n", ((struct net_device *)brc->txifp)->name);
+#endif
+
+	return;
+}
+
+/*
+ * Add bridge cache entry.
+ */
+void
+br_brc_add(unsigned char *ea, struct net_device *rxdev, struct sk_buff *skb)
+{
+	ctf_brc_t brc_entry;
+	struct ethhdr *eth;
+	struct arphdr *arp;
+	unsigned char *arp_ptr = NULL;
+
+	/* Add brc entry only if packet is received on ctf 
+	 * enabled interface
+	 */
+	if (!ctf_isenabled(kcih, ((rxdev->priv_flags & IFF_802_1Q_VLAN) ?
+	                   vlan_dev_real_dev(rxdev) : rxdev)))
+		return;
+
+	if (skb) {
+		/* Only handle ARP Reply */
+		eth = (struct ethhdr *)skb_mac_header(skb);
+		if (eth->h_proto == htons(ETHER_TYPE_ARP)) {
+			arp = (struct arphdr *)skb_network_header(skb);
+			if (arp->ar_hrd == htons(ARPHRD_ETHER) &&
+			    arp->ar_pro == htons(ETH_P_IP) &&
+			    arp->ar_op == htons(ARPOP_REPLY)) {
+			    /* Extract source ip fields */
+				arp_ptr = (unsigned char *)(arp+1);
+				arp_ptr += skb->dev->addr_len;
+			}
+		}
+	}
+
+	br_brc_init(&brc_entry, ea, rxdev, arp_ptr);
+
+#ifdef DEBUG
+	printk("%s: Adding brc entry\n", __FUNCTION__);
+#endif
+
+	/* Add the bridge cache entry */
+	ctf_brc_add(kcih, &brc_entry);
+
+	return;
+}
+
+#endif /* HNDCTF */
 
 static struct kmem_cache *br_fdb_cache __read_mostly;
 static int fdb_insert(struct net_bridge *br, struct net_bridge_port *source,
@@ -82,6 +182,17 @@ static void fdb_rcu_free(struct rcu_head *head)
 static inline void fdb_delete(struct net_bridge_fdb_entry *f)
 {
 	hlist_del_rcu(&f->hlist);
+
+#ifdef HNDCTF
+	/* Delete the corresponding brc entry when it expires
+	 * or deleted by user.
+	 */
+/* AirTies Start */
+	if (is_br_ctf_enabled())
+/* AirTies End */
+		ctf_brc_delete(kcih, f->addr.addr);
+#endif /* HNDCTF */
+
 	call_rcu(&f->rcu, fdb_rcu_free);
 }
 
@@ -128,7 +239,9 @@ void br_fdb_cleanup(unsigned long _data)
 {
 	struct net_bridge *br = (struct net_bridge *)_data;
 	unsigned long delay = hold_time(br);
-	unsigned long next_timer = jiffies + br->ageing_time;
+/* AirTies Start */
+	unsigned long next_timer = jiffies + br->forward_delay;
+/* AirTies End */
 	int i;
 
 	spin_lock_bh(&br->hash_lock);
@@ -141,9 +254,53 @@ void br_fdb_cleanup(unsigned long _data)
 			if (f->is_static)
 				continue;
 			this_timer = f->ageing_timer + delay;
-			if (time_before_eq(this_timer, jiffies))
+			if (time_before_eq(this_timer, jiffies)) {
+#ifdef HNDCTF
+/* AirTies Start */
+				if(is_br_ctf_enabled()) {
+/* AirTies End */
+					ctf_brc_t *brcp;
+
+					ctf_brc_acquire(kcih);
+
+					/* Before expiring the fdb entry check the brc
+					 * live counter to make sure there are no frames
+					 * on this connection for timeout period.
+					 */
+					brcp = ctf_brc_lkup(kcih, f->addr.addr, TRUE);
+					if (brcp != NULL) {
+						uint32 arpip = 0;
+
+						if (brcp->live > 0) {
+							brcp->live = 0;
+							brcp->hitting = 0;
+							ctf_brc_release(kcih);
+							f->ageing_timer = jiffies;
+							continue;
+						} else if (brcp->hitting > 0) {
+							/* When bridge deletes a CTF hitting cache entry,
+							 * we use DHCP "probes" (ARP Request) to trigger
+							 * the CTF fast path restoration.
+							 */
+							brcp->hitting = 0;
+							if (brcp->ip != 0)
+								arpip = brcp->ip;
+						}
+						ctf_brc_release(kcih);
+						if (arpip != 0)
+							arp_send(ARPOP_REQUEST, ETH_P_ARP,
+								arpip, br->dev, 0, NULL,
+								NULL, NULL);
+					} else {
+						ctf_brc_release(kcih);
+					}
+/* AirTies Start */
+				}
+/* AirTies End */
+
+#endif /* HNDCTF */
 				fdb_delete(f);
-			else if (time_before(this_timer, next_timer))
+			} else if (time_before(this_timer, next_timer))
 				next_timer = this_timer;
 		}
 	}
@@ -215,7 +372,7 @@ void br_fdb_delete_by_port(struct net_bridge *br,
 }
 
 /* No locking or refcounting, assumes caller has rcu_read_lock */
-struct net_bridge_fdb_entry *__br_fdb_get(struct net_bridge *br,
+struct net_bridge_fdb_entry * BCMFASTPATH_HOST __br_fdb_get(struct net_bridge *br,
 					  const unsigned char *addr)
 {
 	struct hlist_node *h;
@@ -315,10 +472,18 @@ static inline struct net_bridge_fdb_entry *fdb_find(struct hlist_head *head,
 	return NULL;
 }
 
+#ifdef HNDCTF
+static struct net_bridge_fdb_entry *fdb_create(struct hlist_head *head,
+					       struct net_bridge_port *source,
+					       const unsigned char *addr,
+					       int is_local,
+					       struct sk_buff *skb)
+#else
 static struct net_bridge_fdb_entry *fdb_create(struct hlist_head *head,
 					       struct net_bridge_port *source,
 					       const unsigned char *addr,
 					       int is_local)
+#endif
 {
 	struct net_bridge_fdb_entry *fdb;
 
@@ -331,6 +496,16 @@ static struct net_bridge_fdb_entry *fdb_create(struct hlist_head *head,
 		fdb->is_local = is_local;
 		fdb->is_static = is_local;
 		fdb->ageing_timer = jiffies;
+
+		/* Add bridge cache entry for non local hosts */
+#ifdef HNDCTF
+/* AirTies Start */
+		if (is_br_ctf_enabled()) {
+/* AirTies End */
+			if (!is_local && (source->state == BR_STATE_FORWARDING))
+				br_brc_add((unsigned char *)addr, source->dev, skb);
+		}
+#endif /* HNDCTF */
 	}
 	return fdb;
 }
@@ -357,11 +532,42 @@ static int fdb_insert(struct net_bridge *br, struct net_bridge_port *source,
 		fdb_delete(fdb);
 	}
 
+#ifdef HNDCTF
+	if (!fdb_create(head, source, addr, 1, NULL))
+#else
 	if (!fdb_create(head, source, addr, 1))
+#endif
 		return -ENOMEM;
 
 	return 0;
 }
+
+/* AirTies Start */
+#if defined(CONFIG_AIR_ADD_DEL_BRIDGE_FDB_ENTRY)
+int br_fdb_delete(struct net_bridge *br, struct net_bridge_port *source,
+		  const unsigned char *addr)
+{
+	struct hlist_head *head;
+	struct net_bridge_fdb_entry *fdb;
+
+	spin_lock_bh(&br->hash_lock);
+
+	if (!is_valid_ether_addr(addr)) {
+		spin_unlock_bh(&br->hash_lock);
+		return -EINVAL;
+	}
+
+	head = &br->hash[br_mac_hash(addr)];
+	fdb = fdb_find(head, addr);
+	if (fdb)
+		fdb_delete(fdb);
+
+	spin_unlock_bh(&br->hash_lock);
+
+	return 0;
+}
+#endif /* CONFIG_AIR_ADD_DEL_BRIDGE_FDB_ENTRY */
+/* AirTies End */
 
 int br_fdb_insert(struct net_bridge *br, struct net_bridge_port *source,
 		  const unsigned char *addr)
@@ -374,8 +580,13 @@ int br_fdb_insert(struct net_bridge *br, struct net_bridge_port *source,
 	return ret;
 }
 
-void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+#ifdef HNDCTF
+void BCMFASTPATH_HOST br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+		   const unsigned char *addr, struct sk_buff *skb)
+#else
+void BCMFASTPATH_HOST br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
 		   const unsigned char *addr)
+#endif
 {
 	struct hlist_head *head = &br->hash[br_mac_hash(addr)];
 	struct net_bridge_fdb_entry *fdb;
@@ -393,19 +604,41 @@ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
 	if (likely(fdb)) {
 		/* attempt to update an entry for a local interface */
 		if (unlikely(fdb->is_local)) {
+/* AirTies Start */
 			if (net_ratelimit())
 				br_warn(br, "received packet on %s with "
 					"own address as source address\n",
 					source->dev->name);
+/* AirTies End */
 		} else {
 			/* fastpath: update of existing entry */
+#ifdef HNDCTF
+			/* Add the entry if the addr is new, or
+			 * update the brc entry incase the host moved from
+			 * one bridge to another or to a different port under
+			 * the same bridge.
+			 */
+/* AirTies Start */
+			if (is_br_ctf_enabled()) {
+/* AirTies End */
+				if (source->state == BR_STATE_FORWARDING)
+					br_brc_add((unsigned char *)addr, source->dev, skb);
+/* AirTies Start */
+			}
+/* AirTies End */
+#endif /* HNDCTF */
+
 			fdb->dst = source;
 			fdb->ageing_timer = jiffies;
 		}
 	} else {
 		spin_lock(&br->hash_lock);
 		if (!fdb_find(head, addr))
+#ifdef HNDCTF
+			fdb_create(head, source, addr, 0, skb);
+#else
 			fdb_create(head, source, addr, 0);
+#endif
 		/* else  we lose race and someone else inserts
 		 * it first, don't bother updating
 		 */

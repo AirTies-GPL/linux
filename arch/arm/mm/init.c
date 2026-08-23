@@ -281,6 +281,11 @@ void __init arm_memblock_init(struct meminfo *mi, struct machine_desc *mdesc)
 #else
 	memblock_reserve(__pa(_stext), _end - _stext);
 #endif
+/* AirTies Start */
+#if defined(CONFIG_AIR_CRASH_LOG)
+	memblock_reserve(__pa((((unsigned long)_end + PAGE_SIZE - 1) >> PAGE_SHIFT) << PAGE_SHIFT),  PAGE_SIZE * CONFIG_AIR_CRASH_LOG_PAGE_COUNT);
+#endif /* AIR_CRASH_LOG */
+/* AirTies End */
 #ifdef CONFIG_BLK_DEV_INITRD
 	if (phys_initrd_size &&
 	    memblock_is_region_reserved(phys_initrd_start, phys_initrd_size)) {

@@ -1,6 +1,6 @@
 Linux 2.4 on the CRIS architecture
 ==================================
-$Id: README,v 1.7 2001/04/19 12:38:32 bjornw Exp $
+$Id: README,v 1.7 2001/04/19 12:38:32 Exp $
 
 This is a port of Linux 2.4 to Axis Communications ETRAX 100LX embedded 
 network CPU. For more information about CRIS and ETRAX please see further
@@ -184,12 +184,3 @@ SwapFree:            0 kB
 
 (All programs are statically linked to the libc at this point - we have not ported the
  shared libraries yet)
-
-
-
-
-
-
-
-
-

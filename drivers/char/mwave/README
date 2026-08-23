@@ -44,4 +44,3 @@ Accessing the driver
 You must also create a node for the driver:
   mkdir -p /dev/modems
   mknod --mode=660 /dev/modems/mwave c 10 219
-

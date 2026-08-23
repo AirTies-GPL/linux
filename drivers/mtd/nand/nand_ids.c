@@ -63,8 +63,15 @@ struct nand_flash_dev nand_flash_ids[] = {
 	{"NAND 128MiB 1,8V 16-bit",	0x49, 512, 128, 0x4000, NAND_BUSWIDTH_16},
 	{"NAND 128MiB 3,3V 16-bit",	0x74, 512, 128, 0x4000, NAND_BUSWIDTH_16},
 	{"NAND 128MiB 3,3V 16-bit",	0x59, 512, 128, 0x4000, NAND_BUSWIDTH_16},
+	{"NAND 128MiB 3,3V 8-bit",	0xC2, 512, 128, 0x4000, 0},
 
 	{"NAND 256MiB 3,3V 8-bit",	0x71, 512, 256, 0x4000, 0},
+
+#ifdef CONFIG_BCM47XX
+	/* MLC nand flash; sub-page write is not supported */
+	{"NAND 8GiB 1,8V 8-bit",	0xde, 8192, 8192, 0x100000, NAND_NO_SUBPAGE_WRITE},
+	{"NAND 8GiB 1,8V 8-bit",	0x64, 8192, 8192, 0x200000, NAND_NO_SUBPAGE_WRITE},
+#endif /* CONFIG_BCM47XX */
 
 	/*
 	 * These are the new chips with large page size. The pagesize and the

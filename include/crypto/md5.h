@@ -14,4 +14,10 @@ struct md5_state {
 	u64 byte_count;
 };
 
+/* AirTies Start */
+#ifdef CONFIG_CRYPTO_MD5_EXP_FUNC
+extern int _md5sum(const u8 *data, unsigned int len, u8 *out);
+#endif
+/* AirTies End */
+
 #endif

@@ -84,13 +84,13 @@ struct net_bridge_port_group {
 struct net_bridge_mdb_entry
 {
 	struct hlist_node		hlist[2];
-	struct hlist_node		mglist;
 	struct net_bridge		*br;
 	struct net_bridge_port_group	*ports;
 	struct rcu_head			rcu;
 	struct timer_list		timer;
 	struct timer_list		query_timer;
 	struct br_ip			addr;
+	bool				mglist;
 	u32				queries_sent;
 };
 
@@ -123,6 +123,9 @@ struct net_bridge_port
 	bridge_id			designated_bridge;
 	u32				path_cost;
 	u32				designated_cost;
+/* AirTies Start */
+	unsigned long			designated_age;
+/* AirTies End */
 
 	struct timer_list		forward_delay_timer;
 	struct timer_list		hold_timer;
@@ -229,7 +232,6 @@ struct net_bridge
 	spinlock_t			multicast_lock;
 	struct net_bridge_mdb_htable	*mdb;
 	struct hlist_head		router_list;
-	struct hlist_head		mglist;
 
 	struct timer_list		multicast_router_timer;
 	struct timer_list		multicast_querier_timer;
@@ -342,9 +344,16 @@ extern int br_fdb_fillbuf(struct net_bridge *br, void *buf,
 extern int br_fdb_insert(struct net_bridge *br,
 			 struct net_bridge_port *source,
 			 const unsigned char *addr);
+#ifdef HNDCTF
+extern void br_fdb_update(struct net_bridge *br,
+			  struct net_bridge_port *source,
+			  const unsigned char *addr,
+			  struct sk_buff *skb);
+#else
 extern void br_fdb_update(struct net_bridge *br,
 			  struct net_bridge_port *source,
 			  const unsigned char *addr);
+#endif
 
 /* br_forward.c */
 extern void br_deliver(const struct net_bridge_port *to,
@@ -354,6 +363,11 @@ extern void br_forward(const struct net_bridge_port *to,
 		struct sk_buff *skb, struct sk_buff *skb0);
 extern int br_forward_finish(struct sk_buff *skb);
 extern void br_flood_deliver(struct net_bridge *br, struct sk_buff *skb);
+/* AirTies Start */
+extern int automesh_hacks_enabled;
+extern void br_flood_deliver_to_one(struct net_bridge *br, struct sk_buff *skb);
+/* AirTies End */
+
 extern void br_flood_forward(struct net_bridge *br, struct sk_buff *skb,
 			     struct sk_buff *skb2);
 
@@ -535,6 +549,15 @@ extern void br_sysfs_delbr(struct net_device *dev);
 #define br_sysfs_renameif(p)	(0)
 #define br_sysfs_addbr(dev)	(0)
 #define br_sysfs_delbr(dev)	do { } while(0)
-#endif /* CONFIG_SYSFS */
+#endif
 
+/* AirTies Start */
+#ifdef HNDCTF
+extern bool is_br_ctf_enabled(void);
+#endif /* HNDCTF */
+#if defined(CONFIG_AIR_ADD_DEL_BRIDGE_FDB_ENTRY)
+extern int br_fdb_delete(struct net_bridge *br, struct net_bridge_port *source,
+			 const unsigned char *addr);
+#endif /* CONFIG_AIR_ADD_DEL_BRIDGE_FDB_ENTRY */
+/* AirTies End */
 #endif

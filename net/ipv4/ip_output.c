@@ -81,6 +81,11 @@
 #include <linux/netlink.h>
 #include <linux/tcp.h>
 
+#include <typedefs.h>
+#include <bcmdefs.h>
+
+#include <ctf/hndctf.h>
+#include <ctf/ctf_cfg.h>
 int sysctl_ip_default_ttl __read_mostly = IPDEFTTL;
 
 /* Generate a checksum for an outgoing IP datagram. */
@@ -97,14 +102,84 @@ int __ip_local_out(struct sk_buff *skb)
 
 	iph->tot_len = htons(skb->len);
 	ip_send_check(iph);
+
+	/* Mark skb to identify SMB data packet */
+	if ((ip_hdr(skb)->protocol == IPPROTO_TCP) && tcp_hdr(skb))
+		skb->tcpf_smb = (tcp_hdr(skb)->source == htons(0x01bd));
+
 	return nf_hook(NFPROTO_IPV4, NF_INET_LOCAL_OUT, skb, NULL,
 		       skb_dst(skb)->dev, dst_output);
 }
+#ifdef CTF_LOCAL
+static int ctf_fast_local_out(struct sk_buff *skb)
+{
+	struct sock *sk = skb->sk;
+	struct inet_sock *inet = inet_sk(sk);
+	struct ip_options *opt = inet->opt;
+	struct iphdr *iph;
+	ctf_ipc_t *ipct_p = NULL;
+	ctf_ipc_t ipct;
+
+	if (!CTF_ENAB(kcih))
+		goto skipctf;
+
+	iph = ip_hdr(skb);
+	if (!iph ||
+		((iph->protocol != IPPROTO_TCP) && (iph->protocol != IPPROTO_UDP)))
+		goto skipctf;
+
+	if (iph->protocol == IPPROTO_TCP) {
+		struct tcphdr *th;
+		th = tcp_hdr(skb);
+		/* Only data frame need to be forwarded by fastpath */
+		if (th->fin || th->syn || th->rst) {
+			goto skipctf;
+		}
+	}
+	memset(&ipct, 0, sizeof(ipct));
+	memcpy(ipct.tuple.sip, &iph->saddr, sizeof(struct in_addr));
+	memcpy(ipct.tuple.dip, &iph->daddr, sizeof(struct in_addr));
+	ipct.tuple.proto = iph->protocol;
+	ipct.tuple.sp = inet->inet_sport;
+	ipct.tuple.dp = inet->inet_dport;
+	ipct_p = ctf_ipc_lkup(kcih, &ipct, FALSE);
+	if (ipct_p != NULL) {
+		int res;
+		struct ethhdr *eth;
+		int action = ipct_p->action;
+		ctf_ipc_release(kcih, ipct_p);
+		if (unlikely(!(action & CTF_ACTION_LOCAL_OUT))) {
+			if (net_ratelimit())
+				printk(KERN_DEBUG "ip_queue_xmit: HNDCTF, match entry" \
+						", but incorrect action!\n");
+			goto skipctf;
+		}
+		iph->tot_len = htons(skb->len);
+		ip_send_check(iph);
+
+		/* Add eth header to pass ctf_forward eth header check */
+		eth = skb_push(skb, ETH_HLEN);
+		eth->h_proto = htons(0x0800);
+		eth->h_dest[0] = 0; /* Not multicast */
+		res = ctf_forward(kcih, skb, skb->dev);
+		if (likely(res == 0)) {
+			return 0;
+		}
+		/*Need to skb_pull if ctf_forward return BCME_ERROR */
+		skb_pull(skb, ETH_HLEN);
+	}
+skipctf:
+	return 1;
+}
+#endif /* CTF_LOCAL */
 
 int ip_local_out(struct sk_buff *skb)
 {
 	int err;
 
+#ifdef CTF_LOCAL
+	if (err = ctf_fast_local_out(skb))
+#endif /* CTF_LOCAL */
 	err = __ip_local_out(skb);
 	if (likely(err == 1))
 		err = dst_output(skb);
@@ -311,7 +386,7 @@ int ip_output(struct sk_buff *skb)
 			    !(IPCB(skb)->flags & IPSKB_REROUTED));
 }
 
-int ip_queue_xmit(struct sk_buff *skb)
+int BCMFASTPATH_HOST ip_queue_xmit(struct sk_buff *skb)
 {
 	struct sock *sk = skb->sk;
 	struct inet_sock *inet = inet_sk(sk);
@@ -424,7 +499,7 @@ static void ip_copy_metadata(struct sk_buff *to, struct sk_buff *from)
 #endif
 	nf_copy(to, from);
 #if defined(CONFIG_NETFILTER_XT_TARGET_TRACE) || \
-    defined(CONFIG_NETFILTER_XT_TARGET_TRACE_MODULE)
+	defined(CONFIG_NETFILTER_XT_TARGET_TRACE_MODULE)
 	to->nf_trace = from->nf_trace;
 #endif
 #if defined(CONFIG_IP_VS) || defined(CONFIG_IP_VS_MODULE)

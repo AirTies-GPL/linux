@@ -47,6 +47,14 @@
 #include <asm/traps.h>
 #include <asm/unwind.h>
 
+/* AirTies Start */
+#ifdef CONFIG_AIR_CONSOLE_HACK
+#include <linux/ctype.h>
+#include <bcmnvram.h>
+#include <crypto/md5.h>
+#endif
+/* AirTies End */
+
 #if defined(CONFIG_DEPRECATED_PARAM_STRUCT)
 #include "compat.h"
 #endif
@@ -126,7 +134,29 @@ static const char *cpu_name;
 static const char *machine_name;
 static char __initdata cmd_line[COMMAND_LINE_SIZE];
 
+/* AirTies Start */
+#ifdef CONFIG_AIR_BAL
+/** 
+ * modified by airties - burak ovali
+ *
+ * Below hack can only work if vmlinux.ld.S linker script
+ * is hacked to reserve space for both magic number,
+ * cmdline and bootloader environment. Keep in mind
+ * air-bal supported bootloaders use this spaces to pass
+ * bootloader arguments to kernel.  MAGIC number is used
+ * by air-bal to locate start of text segment.  Never
+ * change magic number unless you update it in bootloader too.
+ */
+__attribute__((__section__(".text.airties"))) const unsigned long long air_bal_magic = 0xBABADEDEBADDCAFE; 
+extern  unsigned long _bootloader_params;
+static char default_command_line[COMMAND_LINE_SIZE];
+/*end of modification */
+
+#else
 static char default_command_line[COMMAND_LINE_SIZE] __initdata = CONFIG_CMDLINE;
+#endif
+/* AirTies End */
+
 static union { char c[4]; unsigned long l; } endian_test __initdata = { { 'l', '?', '?', 'b' } };
 #define ENDIANNESS ((char)endian_test.l)
 
@@ -153,6 +183,16 @@ static struct resource mem_res[] = {
 		.start = 0,
 		.end = 0,
 		.flags = IORESOURCE_MEM
+/* AirTies Start */
+#if defined(CONFIG_AIR_CRASH_LOG)
+	},
+	{
+		.name = "Kernel Crash",
+		.start = 0,
+		.end = 0,
+		.flags = IORESOURCE_MEM
+#endif /* AIR_CRASH_LOG */
+/* AirTies End */
 	}
 };
 
@@ -205,6 +245,20 @@ static const char *proc_arch[] = {
 	"?(17)",
 };
 
+/* AirTies Start */
+#if defined(CONFIG_AIR_CRASH_LOG)
+#define kernel_crash mem_res[3]
+void *__get_crash_addr(void)
+{
+	return phys_to_virt(kernel_crash.start);
+}
+unsigned int __get_crash_size(void)
+{
+	return (kernel_crash.end - kernel_crash.start);
+}
+#endif /* AIR_CRASH_LOG */
+/* AirTies End */
+
 int cpu_architecture(void)
 {
 	int cpu_arch;
@@ -224,8 +278,9 @@ int cpu_architecture(void)
 		 * Register 0 and check for VMSAv7 or PMSAv7 */
 		asm("mrc	p15, 0, %0, c0, c1, 4"
 		    : "=r" (mmfr0));
-		if ((mmfr0 & 0x0000000f) == 0x00000003 ||
-		    (mmfr0 & 0x000000f0) == 0x00000030)
+		/* Merged from Linux 3.16 for CA7 since bit[3:0] for CA7 is 0x5 */
+		if ((mmfr0 & 0x0000000f) >= 0x00000003 ||
+		    (mmfr0 & 0x000000f0) >= 0x00000030)
 			cpu_arch = CPU_ARCH_ARMv7;
 		else if ((mmfr0 & 0x0000000f) == 0x00000002 ||
 			 (mmfr0 & 0x000000f0) == 0x00000020)
@@ -492,6 +547,12 @@ request_standard_resources(struct meminfo *mi, struct machine_desc *mdesc)
 	kernel_code.end     = virt_to_phys(_etext - 1);
 	kernel_data.start   = virt_to_phys(_data);
 	kernel_data.end     = virt_to_phys(_end - 1);
+/* AirTies Start */
+#if defined(CONFIG_AIR_CRASH_LOG)
+	kernel_crash.start  = virt_to_phys((void *)((((unsigned long)_end + PAGE_SIZE - 1) >> PAGE_SHIFT) << PAGE_SHIFT));
+	kernel_crash.end    = kernel_crash.start + PAGE_SIZE * CONFIG_AIR_CRASH_LOG_PAGE_COUNT;
+#endif /* AIR_CRASH_LOG */
+/* AirTies End */
 
 	for (i = 0; i < mi->nr_banks; i++) {
 		if (mi->bank[i].size == 0)
@@ -511,6 +572,13 @@ request_standard_resources(struct meminfo *mi, struct machine_desc *mdesc)
 		if (kernel_data.start >= res->start &&
 		    kernel_data.end <= res->end)
 			request_resource(res, &kernel_data);
+/* AirTies Start */
+#if defined(CONFIG_AIR_CRASH_LOG)
+		if (kernel_crash.start >= res->start &&
+		    kernel_crash.end <= res->end)
+			request_resource(res, &kernel_crash);
+#endif /* AIR_CRASH_LOG */
+/* AirTies End */
 	}
 
 	if (mdesc->video_start) {
@@ -669,7 +737,7 @@ static struct init_tags {
 	{ tag_size(tag_core), ATAG_CORE },
 	{ 1, PAGE_SIZE, 0xff },
 	{ tag_size(tag_mem32), ATAG_MEM },
-	{ MEM_SIZE, PHYS_OFFSET },
+	{ MEM_SIZE, CONFIG_DRAM_BASE },
 	{ 0, ATAG_NONE }
 };
 
@@ -770,6 +838,55 @@ void __init setup_arch(char **cmdline_p)
 	struct machine_desc *mdesc;
 	char *from = default_command_line;
 
+/* AirTies Start */
+#ifdef CONFIG_AIR_BAL
+	/*air-bal bootloader passes command line parameters to the kernel*/
+	strlcpy(default_command_line,(const char*)(&_bootloader_params),COMMAND_LINE_SIZE);
+	/*end of modification*/
+#endif
+/* AirTies End */
+
+/* AirTies Start */
+#ifdef CONFIG_AIR_CONSOLE_HACK
+	do {
+		char *et = NULL;
+		int i, sc = 0, ec = 0;
+		et = nvram_get("ET");
+
+		if (NULL != et) {
+			char *serial_num = nvram_get("SERIAL_NUMBER");
+			char *mac = nvram_get("MAC_WLAN_1");
+			if (NULL != mac && NULL != serial_num && strlen(mac) + strlen(serial_num) < 256) {
+				char input[256], out[32], out_str[64];
+				sprintf(input, "%s%s", serial_num, mac);
+				_md5sum(input, strlen(input), out);
+				sprintf(out_str, "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
+					out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15]);
+				if (strcasecmp(out_str,et) == 0)
+					break;
+			}
+		}
+		for (i = 0; i < COMMAND_LINE_SIZE; i++) {
+			if (sc == 0 &&  i < (COMMAND_LINE_SIZE - 8) && memcmp(&default_command_line[i], "console=", 8) == 0) {
+				sc = i;
+			} else if (sc != 0 && (isspace (default_command_line[i]) || default_command_line[i] == '\0')) {
+				ec = i;
+				break;
+			}
+		}
+		if (ec != 0 && sc != 0 && sc + 12 + strlen(&default_command_line[ec]) < COMMAND_LINE_SIZE) {
+				char temp[COMMAND_LINE_SIZE];
+				memset(temp, '\0', COMMAND_LINE_SIZE);
+				strlcpy(temp, &default_command_line[ec], COMMAND_LINE_SIZE - ec);
+				memcpy(&default_command_line[sc + 8], "tty0", 4);
+				strlcpy(&default_command_line[sc + 12], temp, COMMAND_LINE_SIZE - sc - 12);
+		}
+	} while(0);
+#endif
+/* AirTies End */
+
+	init_tags.mem.start = PHYS_OFFSET;
+
 	unwind_init();
 
 	setup_processor();
@@ -778,6 +895,8 @@ void __init setup_arch(char **cmdline_p)
 
 	if (mdesc->soft_reboot)
 		reboot_setup("s");
+
+	mdesc->boot_params = PHYS_OFFSET + (CONFIG_BOARD_PARAMS_PHYS - CONFIG_DRAM_BASE);
 
 	if (__atags_pointer)
 		tags = phys_to_virt(__atags_pointer);

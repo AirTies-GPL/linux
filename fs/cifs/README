@@ -750,5 +750,3 @@ installed and something like the following lines should be added to the
 
 create cifs.spnego * * /usr/local/sbin/cifs.upcall %k
 create dns_resolver * * /usr/local/sbin/cifs.upcall %k
-
-

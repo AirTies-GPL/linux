@@ -1,0 +1,207 @@
+
+#
+# AirTies Additions/Workarounds
+#
+
+menu "AirTies Additions / Workarounds"
+
+config AIR_PACKET_DUMP
+	bool "Dump packet data at the driver level for ethernet-like packets"
+	default n
+	help
+	  Dump packet data at the driver level for ethernet-like packets. There are
+	  4 variables controlling the behaviour. They can be set as bootloader
+	  environment variables.
+
+	      et_pdump_smac_addr -> smac addr in "aa:bb:cc:dd:ee:ff" form
+	      et_pdump_dmac_addr -> dmac addr in "aa:bb:cc:dd:ee:ff" form
+	      et_pdump_prot      -> protocol of the packet in hexadecimal form
+				    such as 0x800 (IP packet)
+	      et_pdump_len       -> how many bytes will be printed. If nothing
+				    specified, it defaults to 48 bytes
+
+	  This option is for debugging purposes. It may continue to be in the production
+	  system releases but beware of calling the relevant function, which might have
+	  unnecessary effects on the performance.
+
+	  If you want to have this option, then say Y here
+
+config AIRWA_VLANID_TO_SKIP_CTF
+	bool "Tell CTF not to mangle packets coming from a specific VLAN"
+	default n
+	help
+	  CTF strips vlan field from any packet it handles. This is at least what is
+	  observed with its default settings. There may be other options which says
+	  CTF not to mess with it. However, they are still unclear and investigated.
+
+	  This workaround tells CTF not to work on packets coming from a specific
+	  VLAN, which translates to packets going to network stack instead of cut
+	  through forwarding.
+
+	  Currently, one VLAN id is supported and there is a bootloader variable which
+	  tells what VLAN id it is. The name of the variable: "et_vlanid_to_skip_ctf".
+
+	  Setting it to a value causes CTF not to deal with packets coming that VLAN.
+
+	  If you want to have this fix, then say Y here
+
+config AIR_PAGE_ALLOC_COSTLY_ORDER
+	int "Specify PAGE_ALLOC_COSTLY_ORDER"
+	default 3
+	help
+	  It is the order at which allocations are deemed costly to service.
+	  That is between allocation orders which should coelesce naturally under reasonable reclaim pressure and those which will not.
+
+config AIR_BCMTAGS
+	bool "Enable Broadcom TAGS in packets received on switch"
+	depends on BCM947XX
+	help
+	  When this option is enabled, every time switch sends a packet to the CPU, it will
+	  insert a Broadcom tag so that we can learn from which switch port the packet is
+	  originated. It is also true that when Broadcom tag is enabled, that header should
+	  be inserted to every egress packet originated from the CPU. Otherwise, switch will
+	  drop packets. Outgoing brcm tag may carry information to the switch like which port
+	  the packet should be directed.
+
+	  If you want to have this option, then say Y here
+
+config AIR_EGRESS_FILTER
+	bool "Enable Egress Packet Filter (steering, l2fx etc.)"
+	default y
+	help
+	  This option enabled filtering out of the airties protocol packets for ethernet ports
+
+config AIR_NETDEV_INTF_PER_PORT
+	int "Specify interface-per-switch-port count"
+	default 1
+	depends on BCM947XX && AIR_BCMTAGS
+	help
+	  A feature of representing each switch port with a Linux netdev interface. In the
+	  default state, there is only one interface, which represents all the switch ports.
+	  If this value is set to the switch port count found in the board, then it will
+	  create one interface for each switch port. The number of interface count can be
+	  overriden by a bootloader environment variable called: et_number_of_intfs
+
+	  If you want to have this option, then say Y here
+
+config AIR_NETDEV_INTF_PER_PORT_WITH_VLAN
+	bool "VLAN support for interface-per-port"
+	default n
+	depends on AIR_BCMTAGS
+	help
+	  When interface-per-port is enabled, there are as many interfaces as switch
+	  ports. What does this mean that packets destined to an interface should be
+	  sent to the specific port which is represented by that interface. e.g.
+	    port 0 <-> eth0
+	    port 1 <-> eth1
+	  A packet whose destination is eth0 should be sent to switch port 0.
+
+	  This is accomplished by giving explicit direction to the switch. Broadcom
+	  tag is utilized for this purpose. It can be set by software to an explicit
+	  direction instruction to the switch with a port number(s). In the above
+	  example, setting explicit direction command with a port number of 0 will
+	  send the packet to port 0.
+
+	  Nevertheless, it has some drawbacks. This overrides the switch forwarding
+	  logic, which means that it may break 802.1q VLAN forwarding logic. e.g.
+	    port 0 <-> eth0 (vlan = 100)
+	    port 1 <-> eth1 (vlan = 200)
+	  A broadcast packet targeted to 200 vlan with a destination of eth0/port 0
+	  will go to that VLAN when interface-per-port is active, which is not the
+	  case if switch 802.1q VLAN forwarding was the sole deciding logic. This is
+	  not correct behaviour. Enabling interface-per-port necessitates some logic
+	  to be moved from switch to software and the scope of changes are dependent
+	  on if hardware switching is on or off. The best place to handle them is in
+	  Linux Bridge. However, it needs more work. What this feature does is simply
+	  respect the switch 802.1q forwarding logic. However, it has limitations.
+	  One port can be only in one VLAN. Putting one port to multiple VLANs are
+	  not supported.
+
+	  It checks if a packet should go to the switch or not by comparing the
+	  port/interface vlanid to the packets'. If they match, then the packet
+	  is allowed to go to the switch. Otherwise, it is dropped. Besides,
+	  STP and l2 generated packets (AirTies proprietary protocols) are handled
+	  too.
+
+	  If you want to have this option, then say Y here
+
+config AIR_ADD_DEL_BRIDGE_FDB_ENTRY
+	bool "Adding / Deleting bridge fdb entries from user space"
+	default n
+	help
+	  This feature allows adding or deleting linux bridge fdb entries from
+	  user space. These entries are local, static entries and never age out.
+	  Note that they are not learnt. If an entry is not needed to be behind
+	  an interface when added, then interface name should be "null".
+
+	  If you want to have this option, then say Y here
+
+config AIR_ASW
+	bool "Airties Switch Options"
+	depends on AIR_BCMTAGS
+	default n
+	help
+	  if you want to use AirTies ASW_CONFIG Package, you must open AIR_ASW.
+
+	  If you don't have any idea, pls say N here
+
+config MOCA
+	bool "Moca"
+	depends on ARCH_BRCM && !DISABLE_PCIE2 && GENERIC_GPIO
+	default n
+	help
+	  Support moca requirements 
+
+	  If you don't have any idea, pls say N here
+
+config PCIE2_PWR_CTRL
+	bool "PCIE2 Power Ctrl"
+	depends on ARCH_BRCM && !DISABLE_PCIE2
+	default n
+	help
+	  disable pcie2 tool for user space 
+
+	  If you don't have any idea, pls say N here
+
+config AIR_VLAN_CHAINING
+	bool "Vlan supported ethernet to wireless chaining"
+	depends on ARCH_BRCM
+	select AIR_VLAN_PORTS
+	default n
+	help
+	  Enable Vlan supported ethernet to wireless chaining
+
+	  If you don't have any idea, pls say N here
+
+config AIR_VLAN_PORTS
+	string "airties vlan ports"
+	depends on ARCH_BRCM && AIR_VLAN_CHAINING
+	default ""
+	help
+	  Board dependent vlan port definitions.
+
+config AIR_VLAN2_PORTS
+       string "airties vlan2 ports"
+       depends on ARCH_BRCM && AIR_VLAN_CHAINING
+       default ""
+       help
+         Board dependent vlan2 port definitions.
+
+config AIR_CRASH_LOG
+	bool "air crash log"
+	depends on ARCH_BRCM
+	default n
+	help
+	  store kernel logs to ram if kernel crash, for next soft reset.
+	  for read logs cat /proc/kernel_crash_log
+
+	  If you don't have any idea, pls say N here
+
+config AIR_CRASH_LOG_PAGE_COUNT
+	int "crash log page count"
+	depends on AIR_CRASH_LOG
+	default 2
+	help
+	  crash log buffer page count
+endmenu
+

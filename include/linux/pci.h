@@ -1280,12 +1280,6 @@ static inline void pci_resource_to_user(const struct pci_dev *dev, int bar,
 #endif /* HAVE_ARCH_PCI_RESOURCE_TO_USER */
 
 
-/*
- *  The world is not perfect and supplies us with broken PCI devices.
- *  For at least a part of these bugs we need a work-around, so both
- *  generic (drivers/pci/quirks.c) and per-architecture code can define
- *  fixup hooks to be called for particular buggy devices.
- */
 
 struct pci_fixup {
 	u16 vendor, device;	/* You can use PCI_ANY_ID here of course */
@@ -1522,5 +1516,11 @@ int pci_vpd_find_tag(const u8 *buf, unsigned int off, unsigned int len, u8 rdt);
 int pci_vpd_find_info_keyword(const u8 *buf, unsigned int off,
 			      unsigned int len, const char *kw);
 
+/* AirTies Start */
+#ifdef CONFIG_PCIEASPM_EXTERNAL_CTRL
+void pcie_aspm_change_policy(struct pci_dev *pdev,
+		int aspm_mode);
+#endif /* CONFIG_PCIEASPM_EXTERNAL_CTRL */
+/* AirTies End */
 #endif /* __KERNEL__ */
 #endif /* LINUX_PCI_H */

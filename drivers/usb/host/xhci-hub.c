@@ -42,10 +42,9 @@ static void xhci_hub_descriptor(struct xhci_hcd *xhci,
 	desc->bDescLength = 7 + 2 * temp;
 
 	/* Why does core/hcd.h define bitmap?  It's just confusing. */
-	memset(&desc->DeviceRemovable[0], 0, temp);
-	memset(&desc->DeviceRemovable[temp], 0xff, temp);
+	memset(&desc->u.hs.DeviceRemovable[0], 0, temp);
+	memset(&desc->u.hs.DeviceRemovable[temp], 0xff, temp);
 
-	/* Ugh, these should be #defines, FIXME */
 	/* Using table 11-13 in USB 2.0 spec. */
 	temp = 0;
 	/* Bits 1:0 - support port power switching, or power always on */
@@ -69,11 +68,6 @@ static unsigned int xhci_port_speed(unsigned int port_status)
 		return USB_PORT_STAT_HIGH_SPEED;
 	if (DEV_SUPERSPEED(port_status))
 		return USB_PORT_STAT_SUPER_SPEED;
-	/*
-	 * FIXME: Yes, we should check for full speed, but the core uses that as
-	 * a default in portspeed() in usb/core/hub.c (which is the only place
-	 * USB_PORT_STAT_*_SPEED is used).
-	 */
 	return 0;
 }
 
@@ -217,10 +211,6 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
 			status |= USB_PORT_STAT_C_ENABLE << 16;
 		if ((temp & PORT_OCC))
 			status |= USB_PORT_STAT_C_OVERCURRENT << 16;
-		/*
-		 * FIXME ignoring suspend, reset, and USB 2.1/3.0 specific
-		 * changes
-		 */
 		if (temp & PORT_CONNECT) {
 			status |= USB_PORT_STAT_CONNECTION;
 			status |= xhci_port_speed(temp);

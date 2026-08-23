@@ -1,3 +1,4 @@
+/* Modified by Broadcom Corp. Portions Copyright (c) Broadcom Corp, 2012. */
 /* Connection state tracking for netfilter.  This is separated from,
    but required by, the NAT layer; it can also be used by an iptables
    extension. */
@@ -48,6 +49,35 @@
 
 #define NF_CONNTRACK_VERSION	"0.5.0"
 
+#ifdef HNDCTF
+#include <linux/if.h>
+#include <linux/if_vlan.h>
+#include <linux/if_pppox.h>
+#include <linux/in.h>
+#include <linux/ip.h>
+#include <linux/tcp.h>
+
+#ifdef CONFIG_IPV6
+#include <linux/ipv6.h>
+#include <net/ipv6.h>
+#include <net/ip6_route.h>
+#define IPVERSION_IS_4(ipver)		((ipver) == 4)
+#else
+#define IPVERSION_IS_4(ipver)		1
+#endif /* CONFIG_IPV6 */
+
+#include <net/ip.h>
+#include <net/route.h>
+#include <typedefs.h>
+#include <osl.h>
+#include <ctf/hndctf.h>
+#include <ctf/ctf_cfg.h>
+
+#define NFC_CTF_ENABLED	(1 << 31)
+#else
+#define BCMFASTPATH_HOST
+#endif /* HNDCTF */
+
 int (*nfnetlink_parse_nat_setup_hook)(struct nf_conn *ct,
 				      enum nf_nat_manip_type manip,
 				      const struct nlattr *attr) __read_mostly;
@@ -65,10 +95,883 @@ EXPORT_SYMBOL_GPL(nf_conntrack_max);
 DEFINE_PER_CPU(struct nf_conn, nf_conntrack_untracked);
 EXPORT_PER_CPU_SYMBOL(nf_conntrack_untracked);
 
+#ifdef HNDCTF
+/*
+ *      Display an IP address in readable format.
+ */
+/* Returns the number of 1-bits in x */
+static int
+_popcounts(uint32 x)
+{
+    x = x - ((x >> 1) & 0x55555555);
+    x = ((x >> 2) & 0x33333333) + (x & 0x33333333);
+    x = (x + (x >> 4)) & 0x0F0F0F0F;
+    x = (x + (x >> 16));
+    return (x + (x >> 8)) & 0x0000003F;
+}
+
+bool
+ip_conntrack_is_ipc_allowed(struct sk_buff *skb, u_int32_t hooknum)
+{
+	struct net_device *dev;
+
+	if (!CTF_ENAB(kcih))
+		return FALSE;
+
+	if (hooknum == NF_INET_PRE_ROUTING || hooknum == NF_INET_POST_ROUTING) {
+		dev = skb->dev;
+		if (dev->priv_flags & IFF_802_1Q_VLAN)
+			dev = vlan_dev_real_dev(dev);
+
+		/* Add ipc entry if packet is received on ctf enabled interface
+		 * and the packet is not a defrag'd one.
+		 */
+		if (ctf_isenabled(kcih, dev) && (skb->len <= dev->mtu)) {
+			skb->nfcache |= NFC_CTF_ENABLED;
+		}
+	}
+
+#ifdef CTF_LOCAL
+	else if (hooknum == NF_INET_LOCAL_IN) {
+		if ((skb->dev->flags & IFF_LOOPBACK) || (skb->dev->priv_flags & IFF_EBRIDGE))
+			/* if skbdev is lo, which flags = IFF_MULTICAST | IFF_LOOPBACK | IFF_UP
+			 * or br0, which priv_flag = IFF_EBRIDGE, return false
+			 */
+			return FALSE;
+		skb->nfcache |= NFC_CTF_ENABLED;
+	}
+	else if (hooknum == NF_INET_LOCAL_OUT) {
+		skb->nfcache |= NFC_CTF_ENABLED;
+	}
+#endif /* CTF_LOCAL*/
+	/* Add the cache entries only if the device has registered and
+	 * enabled ctf.
+	 */
+	if (skb->nfcache & NFC_CTF_ENABLED)
+		return TRUE;
+
+	return FALSE;
+}
+
+static int
+ip_conntrack_ipct_delete_one_dir(struct nf_conn *ct, enum ip_conntrack_dir dir)
+{
+	struct nf_conntrack_tuple *tp;
+	ctf_ipc_t ipct;
+	int ipaddr_sz;
+	bool v6;
+
+	if (!CTF_ENAB(kcih))
+		return (0);
+
+	tp = &ct->tuplehash[dir].tuple;
+
+	if ((tp->dst.protonum != IPPROTO_TCP) && (tp->dst.protonum != IPPROTO_UDP))
+		return (0);
+
+#ifdef CONFIG_IPV6
+	v6 = (tp->src.l3num == AF_INET6);
+	ipaddr_sz = (v6) ? sizeof(struct in6_addr) : sizeof(struct in_addr);
+#else
+	v6 = FALSE;
+	ipaddr_sz = sizeof(struct in_addr);
+#endif /* CONFIG_IPV6 */
+
+	memset(&ipct, 0, sizeof(ipct));
+	memcpy(ipct.tuple.sip, &tp->src.u3.ip, ipaddr_sz);
+	memcpy(ipct.tuple.dip, &tp->dst.u3.ip, ipaddr_sz);
+	ipct.tuple.proto = tp->dst.protonum;
+	ipct.tuple.sp = tp->src.u.tcp.port;
+	ipct.tuple.dp = tp->dst.u.tcp.port;
+
+	/* If there are no packets over this connection for timeout period
+	 * delete the entries.
+	 */
+	ctf_ipc_delete(kcih, &ipct, v6);
+
+#ifdef DEBUG
+	printk("%s: Deleting the tuple %x %x %d %d %d\n",
+	       __FUNCTION__, tp->src.u3.ip, tp->dst.u3.ip, tp->dst.protonum,
+	       tp->src.u.tcp.port, tp->dst.u.tcp.port);
+#endif // endif
+
+	return (0);
+}
+
+void
+ip_conntrack_ipct_add(struct sk_buff *skb, u_int32_t hooknum,
+                      struct nf_conn *ct, enum ip_conntrack_info ci,
+                      struct nf_conntrack_tuple *manip)
+{
+	ctf_ipc_t ipc_entry;
+	struct hh_cache *hh;
+	struct ethhdr *eth;
+	struct iphdr *iph;
+	struct tcphdr *tcph;
+	struct rtable *rt;
+	struct nf_conn_help *help;
+	enum ip_conntrack_dir dir;
+	uint8 ipver, protocol;
+#ifdef CTF_LOCAL
+	uint8 localhook = 0;
+#endif /* CTF_LOCAL*/
+#ifdef CONFIG_IPV6
+	struct ipv6hdr *ip6h = NULL;
+#endif /* CONFIG_IPV6 */
+	uint32 nud_flags;
+	bool need_ipct_upd = 0;
+
+	if ((skb == NULL) || (ct == NULL))
+		return;
+
+	/* Check CTF enabled */
+	if (!ip_conntrack_is_ipc_allowed(skb, hooknum))
+		return;
+	/* We only add cache entires for non-helper connections and at
+	 * pre or post routing hooks.
+	 */
+	help = nfct_help(ct);
+	if ((help && help->helper) || (ct->ctf_flags & CTF_FLAGS_EXCLUDED) ||
+	    ((hooknum != NF_INET_PRE_ROUTING) && (hooknum != NF_INET_POST_ROUTING)
+#ifdef CTF_LOCAL
+	    && (hooknum != NF_INET_LOCAL_IN) && (hooknum != NF_INET_LOCAL_OUT)
+#endif /* CTF_LOCAL*/
+	    ))
+		return;
+#ifdef CTF_LOCAL
+	if ((hooknum == NF_INET_LOCAL_IN) || (hooknum == NF_INET_LOCAL_OUT))
+		localhook = hooknum;
+#endif /* CTF_LOCAL*/
+
+	iph = ip_hdr(skb);
+	ipver = iph->version;
+
+	/* Support both IPv4 and IPv6 */
+	if (ipver == 4) {
+		tcph = ((struct tcphdr *)(((__u8 *)iph) + (iph->ihl << 2)));
+		protocol = iph->protocol;
+	}
+#ifdef CONFIG_IPV6
+	else if (ipver == 6) {
+		ip6h = (struct ipv6hdr *)iph;
+		tcph = (struct tcphdr *)ctf_ipc_lkup_l4proto(kcih, ip6h, &protocol);
+		if (tcph == NULL)
+			return;
+#ifdef CTF_LOCAL
+		if (localhook)
+			return; /* CTF_LOCAL doesn't support ipv6 */
+#endif /* CTF_LOCAL */
+	}
+#endif /* CONFIG_IPV6 */
+	else
+		return;
+
+	/* Only TCP and UDP are supported */
+	if (protocol == IPPROTO_TCP) {
+		/* Add ipc entries for connections in established state only */
+		if ((ci != IP_CT_ESTABLISHED) && (ci != (IP_CT_ESTABLISHED+IP_CT_IS_REPLY)))
+			return;
+
+		if (ct->proto.tcp.state >= TCP_CONNTRACK_FIN_WAIT &&
+			ct->proto.tcp.state <= TCP_CONNTRACK_TIME_WAIT)
+			return;
+	}
+	else if (protocol != IPPROTO_UDP)
+		return;
+
+	dir = CTINFO2DIR(ci);
+	need_ipct_upd = 0;
+	if (ct->ctf_flags & (1 << dir)) {
+		if (IPVERSION_IS_4(ipver) && manip && (hooknum == NF_INET_POST_ROUTING))
+			need_ipct_upd = 1;
+		else
+		return;
+	}
+
+	/* Do route lookup for alias address if we are doing DNAT in this
+	 * direction.
+	 */
+	if (skb_dst(skb) == NULL) {
+		/* Find the destination interface */
+		if (IPVERSION_IS_4(ipver)) {
+			u_int32_t daddr;
+
+			if ((manip != NULL) && (HOOK2MANIP(hooknum) == IP_NAT_MANIP_DST))
+				daddr = manip->dst.u3.ip;
+			else
+				daddr = iph->daddr;
+			ip_route_input(skb, daddr, iph->saddr, iph->tos, skb->dev);
+		}
+#ifdef CONFIG_IPV6
+		else
+			ip6_route_input(skb);
+#endif /* CONFIG_IPV6 */
+	}
+
+	/* Ensure the packet belongs to a forwarding connection and it is
+	 * destined to an unicast address.
+	 */
+	rt = (struct rtable *)skb_dst(skb);
+
+	nud_flags = NUD_PERMANENT | NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE;
+#if defined(CTF_PPPOE) || defined(CTF_PPTP) || defined(CTF_L2TP)
+	if ((skb_dst(skb) != NULL) && (skb_dst(skb)->dev != NULL) &&
+	    (skb_dst(skb)->dev->flags & IFF_POINTOPOINT))
+		nud_flags |= NUD_NOARP;
+#endif /* CTF_PPPOE | CTF_PPTP | CTF_L2TP */
+
+	if ((rt == NULL) || (
+#ifdef CTF_LOCAL
+		!localhook && (
+#endif /* CTF_LOCAL*/
+#ifdef CONFIG_IPV6
+			(!IPVERSION_IS_4(ipver) ?
+			 ((rt->dst.input != ip6_forward) ||
+			  !(ipv6_addr_type(&ip6h->daddr) & IPV6_ADDR_UNICAST)) :
+#endif /* CONFIG_IPV6 */
+			 ((rt->dst.input != ip_forward) || (rt->rt_type != RTN_UNICAST))) ||
+			(rt->dst.neighbour == NULL) ||
+			((rt->dst.neighbour->nud_state & nud_flags) == 0))
+#ifdef CTF_LOCAL
+			) ||
+			((localhook == NF_INET_LOCAL_IN) && (rt->rt_type != RTN_LOCAL)) ||
+			((localhook == NF_INET_LOCAL_OUT) && ((rt->rt_type != RTN_UNICAST) ||
+				(rt->dst.neighbour == NULL) ||
+				((rt->dst.neighbour->nud_state & nud_flags) == 0)))
+#endif /* CTF_LOCAL */
+		)
+		return;
+
+	memset(&ipc_entry, 0, sizeof(ipc_entry));
+
+#ifdef CTF_LOCAL
+	if (localhook == NF_INET_LOCAL_OUT) {
+		if (skb_dst(skb) && skb_dst(skb)->hh) {
+			if (skb_dst(skb)->dev->priv_flags & IFF_EBRIDGE) {
+				return;
+			}
+			hh = skb_dst(skb)->hh;
+			eth = (struct ethhdr *)(((unsigned char *)hh->hh_data) + 2);
+			memcpy(ipc_entry.sa.octet, eth->h_source, ETH_ALEN);
+			memcpy(ipc_entry.dhost.octet, eth->h_dest, ETH_ALEN);
+			memcpy(ipc_entry.shost.octet, eth->h_source, ETH_ALEN);
+		} else
+			return;
+	} else if (localhook == NF_INET_LOCAL_IN) {
+		if (!skb->dev)
+			return;
+		memcpy(ipc_entry.sa.octet, eth_hdr(skb)->h_source, ETH_ALEN);
+		memcpy(ipc_entry.dhost.octet, eth_hdr(skb)->h_dest, ETH_ALEN);
+		memcpy(ipc_entry.shost.octet, eth_hdr(skb)->h_source, ETH_ALEN);
+	} else
+#endif /* CTF_LOCAL */
+	{
+	/* Init the neighboring sender address */
+	memcpy(ipc_entry.sa.octet, eth_hdr(skb)->h_source, ETH_ALEN);
+
+	/* If the packet is received on a bridge device then save
+	 * the bridge cache entry pointer in the ip cache entry.
+	 * This will be referenced in the data path to update the
+	 * live counter of brc entry whenever a received packet
+	 * matches corresponding ipc entry matches.
+	 */
+	if ((skb->dev != NULL) && ctf_isbridge(kcih, skb->dev)) {
+		ipc_entry.brcp = ctf_brc_lkup(kcih, eth_hdr(skb)->h_source, FALSE);
+	}
+
+	hh = skb_dst(skb)->hh;
+	if (hh != NULL) {
+		eth = (struct ethhdr *)(((unsigned char *)hh->hh_data) + 2);
+		memcpy(ipc_entry.dhost.octet, eth->h_dest, ETH_ALEN);
+		memcpy(ipc_entry.shost.octet, eth->h_source, ETH_ALEN);
+	} else {
+		memcpy(ipc_entry.dhost.octet, rt->dst.neighbour->ha, ETH_ALEN);
+		memcpy(ipc_entry.shost.octet, skb_dst(skb)->dev->dev_addr, ETH_ALEN);
+	}
+	}
+
+	/* Add ctf ipc entry for this direction */
+	if (IPVERSION_IS_4(ipver)) {
+		ipc_entry.tuple.sip[0] = iph->saddr;
+		ipc_entry.tuple.dip[0] = iph->daddr;
+#ifdef CONFIG_IPV6
+	}	else {
+		memcpy(ipc_entry.tuple.sip, &ip6h->saddr, sizeof(ipc_entry.tuple.sip));
+		memcpy(ipc_entry.tuple.dip, &ip6h->daddr, sizeof(ipc_entry.tuple.dip));
+#endif /* CONFIG_IPV6 */
+	}
+	ipc_entry.tuple.proto = protocol;
+	ipc_entry.tuple.sp = tcph->source;
+	ipc_entry.tuple.dp = tcph->dest;
+
+	ipc_entry.next = NULL;
+
+#ifdef CTF_LOCAL
+	if (localhook == NF_INET_LOCAL_IN) {
+		ipc_entry.action = CTF_ACTION_LOCAL_IN;
+		ipc_entry.txif = NULL;
+		if ((skb->dev->flags & IFF_POINTOPOINT) && (skb->ctf_pppoe_cb[0] == 1)) {
+			ipc_entry.action |= CTF_ACTION_PPPOE_DEL;
+			ipc_entry.ppp_ifp = skb->dev;
+		}
+		goto local_entry;
+	}
+	else {
+#endif /* CTF_LOCAL */
+	/* For vlan interfaces fill the vlan id and the tag/untag actions */
+	if (skb_dst(skb)->dev->priv_flags & IFF_802_1Q_VLAN) {
+		ipc_entry.txif = (void *)vlan_dev_real_dev(skb_dst(skb)->dev);
+			ipc_entry.vid = (vlan_dev_vlan_id(skb_dst(skb)->dev) |
+							vlan_dev_vlan_qos(skb_dst(skb)->dev));
+		ipc_entry.action = ((vlan_dev_vlan_flags(skb_dst(skb)->dev) & 1) ?
+		                    CTF_ACTION_TAG : CTF_ACTION_UNTAG);
+	} else {
+		ipc_entry.txif = skb_dst(skb)->dev;
+		ipc_entry.action = CTF_ACTION_UNTAG;
+	}
+#ifdef CTF_LOCAL
+		if (localhook == NF_INET_LOCAL_OUT) {
+			ipc_entry.action |= CTF_ACTION_LOCAL_OUT;
+		}
+	}
+#endif /* CTF_LOCAL */
+
+#if defined(CTF_PPTP) || defined(CTF_L2TP)
+	if (((skb_dst(skb)->dev->flags & IFF_POINTOPOINT) || (skb->dev->flags & IFF_POINTOPOINT) )) {
+		int pppunit = 0;
+		struct net_device  *pppox_tx_dev=NULL;
+		ctf_ppp_t ctfppp;
+		
+		/* For pppoe interfaces fill the session id and header add/del actions */
+		if (skb_dst(skb)->dev->flags & IFF_POINTOPOINT) {
+			/* Transmit interface and sid will be populated by pppoe module */
+			ipc_entry.ppp_ifp = skb_dst(skb)->dev;
+		} else if (skb->dev->flags & IFF_POINTOPOINT) {
+			ipc_entry.ppp_ifp = skb->dev;
+		} else{
+			ipc_entry.ppp_ifp = NULL;
+			ipc_entry.pppoe_sid = 0xffff;
+		}
+
+		if (ipc_entry.ppp_ifp){
+			struct net_device  *pppox_tx_dev=NULL;
+			ctf_ppp_t ctfppp;
+			if (ppp_get_conn_pkt_info(ipc_entry.ppp_ifp,&ctfppp)){
+				return;
+			}
+			else {
+				if(ctfppp.psk.pppox_protocol == PX_PROTO_OE){
+					goto PX_PROTO_PPPOE;
+				}
+#ifdef CTF_PPTP
+				else if (ctfppp.psk.pppox_protocol == PX_PROTO_PPTP){
+					struct pptp_opt *opt;
+					if(ctfppp.psk.po == NULL) 
+						return;
+					opt=&ctfppp.psk.po->proto.pptp;
+					if (skb_dst(skb)->dev->flags & IFF_POINTOPOINT){
+						ipc_entry.action |= CTF_ACTION_PPTP_ADD;
+
+						/* For PPTP, to get rt information*/
+						if ((manip != NULL) && (HOOK2MANIP(hooknum) == IP_NAT_MANIP_SRC)){
+							struct flowi fl = { .oif = 0,
+							    .nl_u = { .ip4_u =
+								      { .daddr = opt->dst_addr.sin_addr.s_addr,
+									.saddr = opt->src_addr.sin_addr.s_addr,
+									.tos = RT_TOS(0) } },
+							    .proto = IPPROTO_GRE };
+							if (ip_route_output_key(&init_net,&rt, &fl) ) {
+								return;
+							}
+							if (rt==NULL ) 
+								return;
+
+							if (skb_dst(skb)->hh == NULL) {
+								memcpy(ipc_entry.dhost.octet, rt->dst.neighbour->ha, ETH_ALEN);
+							}
+
+						}
+
+						pppox_tx_dev = rt->dst.dev;
+						memcpy(ipc_entry.shost.octet, rt->dst.dev->dev_addr, ETH_ALEN);
+						ctf_pptp_cache(kcih,
+							dst_metric(&rt->dst, RTAX_LOCK)&(1<<RTAX_MTU),
+							dst_metric(&rt->dst, RTAX_HOPLIMIT));
+						
+					}
+					else{
+						ipc_entry.action |= CTF_ACTION_PPTP_DEL;
+					}
+
+					ipc_entry.pppox_opt = &ctfppp.psk.po->proto.pptp;
+				}
+#endif
+#ifdef CTF_L2TP
+				else if (ctfppp.psk.pppox_protocol == PX_PROTO_OL2TP){
+					struct l2tp_opt *opt;
+					if(ctfppp.psk.po == NULL) 
+						return;
+					opt=&ctfppp.psk.po->proto.l2tp;
+					if (skb_dst(skb)->dev->flags & IFF_POINTOPOINT){
+						ipc_entry.action |= CTF_ACTION_L2TP_ADD;
+
+						/* For PPTP, to get rt information*/
+						if ((manip != NULL) && (HOOK2MANIP(hooknum) == IP_NAT_MANIP_SRC)){
+							struct flowi fl = { .oif = 0,
+							    .nl_u = { .ip4_u =
+								      { .daddr = opt->inet.daddr,
+									.saddr = opt->inet.saddr,
+									.tos = RT_TOS(0) } },
+							    .proto = IPPROTO_UDP };
+							if (ip_route_output_key(&init_net,&rt, &fl) ) {
+								return;
+							}
+							if (rt==NULL ) 
+								return;
+
+							if (skb_dst(skb)->hh == NULL) {
+								memcpy(ipc_entry.dhost.octet, rt->dst.neighbour->ha, ETH_ALEN);
+							}
+							
+
+						}
+
+						opt->inet.ttl = dst_metric(&rt->dst, RTAX_HOPLIMIT);
+						pppox_tx_dev = rt->dst.dev;
+						memcpy(ipc_entry.shost.octet, rt->dst.dev->dev_addr, ETH_ALEN);
+						
+					}
+					else{
+						ipc_entry.action |= CTF_ACTION_L2TP_DEL;
+					}
+					
+					ipc_entry.pppox_opt = &ctfppp.psk.po->proto.l2tp;
+				}
+#endif
+				else
+					return;
+				
+				/* For vlan interfaces fill the vlan id and the tag/untag actions */
+				if(pppox_tx_dev){
+					if (pppox_tx_dev ->priv_flags & IFF_802_1Q_VLAN) {
+						ipc_entry.txif = (void *)vlan_dev_real_dev(pppox_tx_dev);
+						ipc_entry.vid = vlan_dev_vlan_id(pppox_tx_dev);
+						ipc_entry.action |= ((vlan_dev_vlan_flags(pppox_tx_dev) & 1) ?
+						                    CTF_ACTION_TAG : CTF_ACTION_UNTAG);
+					} else {
+						ipc_entry.txif = pppox_tx_dev;
+						ipc_entry.action |= CTF_ACTION_UNTAG;
+					}
+				}
+			}
+		}	
+	}
+
+	if (ipc_entry.action & 
+		(CTF_ACTION_L2TP_ADD | CTF_ACTION_L2TP_DEL | CTF_ACTION_PPTP_ADD | CTF_ACTION_PPTP_DEL)) {
+		goto PX_PROTO_PPTP_L2TP;
+	}
+PX_PROTO_PPPOE:
+#endif /* CTF_PPTP | CTF_L2TP */
+
+#ifdef CTF_PPPOE
+	/* For pppoe interfaces fill the session id and header add/del actions */
+	ipc_entry.pppoe_sid = -1;
+	if (skb_dst(skb)->dev->flags & IFF_POINTOPOINT) {
+		/* Transmit interface and sid will be populated by pppoe module */
+		ipc_entry.action |= CTF_ACTION_PPPOE_ADD;
+		skb->ctf_pppoe_cb[0] = 2;
+		ipc_entry.ppp_ifp = skb_dst(skb)->dev;
+	} else if (skb->dev && (skb->dev->flags & IFF_POINTOPOINT) && (skb->ctf_pppoe_cb[0] == 1)) {
+		ipc_entry.action |= CTF_ACTION_PPPOE_DEL;
+		ipc_entry.pppoe_sid = *(uint16 *)&skb->ctf_pppoe_cb[2];
+		ipc_entry.ppp_ifp = skb->dev;
+	}
+#endif
+
+#if defined(CTF_PPTP) || defined(CTF_L2TP)
+PX_PROTO_PPTP_L2TP:
+#endif
+
+	if (((ipc_entry.tuple.proto == IPPROTO_TCP) && (kcih->ipc_suspend & CTF_SUSPEND_TCP_MASK)) ||
+	    ((ipc_entry.tuple.proto == IPPROTO_UDP) && (kcih->ipc_suspend & CTF_SUSPEND_UDP_MASK))) {
+		/* The default action is suspend */
+		ipc_entry.action |= CTF_ACTION_SUSPEND;
+		ipc_entry.susp_cnt = ((ipc_entry.tuple.proto == IPPROTO_TCP) ? 
+			_popcounts(kcih->ipc_suspend & CTF_SUSPEND_TCP_MASK) : 
+			_popcounts(kcih->ipc_suspend & CTF_SUSPEND_UDP_MASK));
+	}
+
+	/* Copy the DSCP value. ECN bits must be cleared. */
+	if (IPVERSION_IS_4(ipver))
+		ipc_entry.tos = IPV4_TOS(iph);
+#ifdef CONFIG_IPV6
+	else
+		ipc_entry.tos = IPV6_TRAFFIC_CLASS(ip6h);
+#endif /* CONFIG_IPV6 */
+	ipc_entry.tos &= IPV4_TOS_DSCP_MASK;
+	if (ipc_entry.tos)
+		ipc_entry.action |= CTF_ACTION_TOS;
+
+#ifdef CONFIG_NF_CONNTRACK_MARK
+	/* Initialize the mark for this connection */
+	if (ct->mark != 0) {
+		ipc_entry.mark.value = ct->mark;
+		ipc_entry.action |= CTF_ACTION_MARK;
+	}
+#endif /* CONFIG_NF_CONNTRACK_MARK */
+
+	/* Update the manip ip and port */
+	if (manip != NULL) {
+		if (HOOK2MANIP(hooknum) == IP_NAT_MANIP_SRC) {
+			ipc_entry.nat.ip = manip->src.u3.ip;
+			ipc_entry.nat.port = manip->src.u.tcp.port;
+			ipc_entry.action |= CTF_ACTION_SNAT;
+			ct->ctf_flags |= CTF_FLAGS_SNAT_CACHED;
+		} else {
+			ipc_entry.nat.ip = manip->dst.u3.ip;
+			ipc_entry.nat.port = manip->dst.u.tcp.port;
+			ipc_entry.action |= CTF_ACTION_DNAT;
+			ct->ctf_flags |= CTF_FLAGS_DNAT_CACHED;
+		}
+	}
+
+	else {
+		if (IPVERSION_IS_4(ipver) &&
+			(ct->ctf_flags & (CTF_FLAGS_DNAT_CACHED | CTF_FLAGS_SNAT_CACHED))) {
+			return;
+		}
+	}
+	/* Do bridge cache lookup to determine outgoing interface
+	 * and any vlan tagging actions if needed.
+	 */
+	if (ctf_isbridge(kcih, ipc_entry.txif)) {
+		ctf_brc_t *brcp;
+
+		ctf_brc_acquire(kcih);
+
+		if ((brcp = ctf_brc_lkup(kcih, ipc_entry.dhost.octet, TRUE)) != NULL) {
+			ipc_entry.txbif = ipc_entry.txif;
+			ipc_entry.action |= brcp->action;
+			ipc_entry.txif = brcp->txifp;
+			ipc_entry.vid = brcp->vid;
+		}
+
+		ctf_brc_release(kcih);
+	}
+
+	if (need_ipct_upd) {
+		if ((ct->ctf_flags & CTF_FLAGS_ROUTE_CACHED)) {
+			ip_conntrack_ipct_delete_one_dir(ct, dir);
+		}
+		else
+			return;
+	}
+#ifdef CTF_LOCAL
+local_entry:
+#endif /* CTF_LOCAL*/
+#ifdef DEBUG
+	if (IPVERSION_IS_4(ipver))
+		printk("%s: Adding ipc entry for [%d]%u.%u.%u.%u:%u - %u.%u.%u.%u:%u\n", __FUNCTION__,
+			ipc_entry.tuple.proto,
+			NIPQUAD(ipc_entry.tuple.sip[0]), ntohs(ipc_entry.tuple.sp),
+			NIPQUAD(ipc_entry.tuple.dip[0]), ntohs(ipc_entry.tuple.dp));
+#ifdef CONFIG_IPV6
+	else
+		printk("\n%s: Adding ipc entry for [%d]\n"
+			"%08x.%08x.%08x.%08x:%u => %08x.%08x.%08x.%08x:%u\n",
+			__FUNCTION__, ipc_entry.tuple.proto,
+			ntohl(ipc_entry.tuple.sip[0]), ntohl(ipc_entry.tuple.sip[1]),
+			ntohl(ipc_entry.tuple.sip[2]), ntohl(ipc_entry.tuple.sip[3]),
+			ntohs(ipc_entry.tuple.sp),
+			ntohl(ipc_entry.tuple.dip[0]), ntohl(ipc_entry.tuple.dip[1]),
+			ntohl(ipc_entry.tuple.dip[2]), ntohl(ipc_entry.tuple.dip[3]),
+			ntohs(ipc_entry.tuple.dp));
+#endif /* CONFIG_IPV6 */
+	printk("sa %02x:%02x:%02x:%02x:%02x:%02x\n",
+			ipc_entry.shost.octet[0], ipc_entry.shost.octet[1],
+			ipc_entry.shost.octet[2], ipc_entry.shost.octet[3],
+			ipc_entry.shost.octet[4], ipc_entry.shost.octet[5]);
+	printk("da %02x:%02x:%02x:%02x:%02x:%02x\n",
+			ipc_entry.dhost.octet[0], ipc_entry.dhost.octet[1],
+			ipc_entry.dhost.octet[2], ipc_entry.dhost.octet[3],
+			ipc_entry.dhost.octet[4], ipc_entry.dhost.octet[5]);
+	printk("[%d] vid: %d action %x\n", hooknum, ipc_entry.vid, ipc_entry.action);
+	if (manip != NULL)
+		printk("manip_ip: %u.%u.%u.%u manip_port %u\n",
+			NIPQUAD(ipc_entry.nat.ip), ntohs(ipc_entry.nat.port));
+#ifdef CTF_LOCAL
+	if (ipc_entry.action & CTF_ACTION_LOCAL_IN)
+		printk("txif: %s\n", "lo");
+	else
+#endif /* CTF_LOCAL*/
+	printk("txif: %s\n", ((struct net_device *)ipc_entry.txif)->name);
+#endif
+
+	ctf_ipc_add(kcih, &ipc_entry, !IPVERSION_IS_4(ipver));
+
+#ifdef CTF_PPPOE
+	if (skb->ctf_pppoe_cb[0] == 2) {
+		ctf_ipc_t *ipct;
+		ipct = ctf_ipc_lkup(kcih, &ipc_entry, ipver == 6);
+		*(uint32 *)&skb->ctf_pppoe_cb[4] = (uint32)ipct;
+		if (ipct != NULL)
+			ctf_ipc_release(kcih, ipct);
+	}
+#endif
+
+	if (!manip && IPVERSION_IS_4(ipver))
+		ct->ctf_flags |= CTF_FLAGS_ROUTE_CACHED;
+	/* Update the attributes flag to indicate a CTF conn */
+	ct->ctf_flags |= (CTF_FLAGS_CACHED | (1 << dir));
+}
+
+int
+ip_conntrack_ipct_delete(struct nf_conn *ct, int ct_timeout)
+{
+	ctf_ipc_t *ipct;
+	struct nf_conntrack_tuple *orig, *repl;
+	ctf_ipc_t orig_ipct, repl_ipct;
+	int ipaddr_sz;
+	bool v6;
+
+	if (!CTF_ENAB(kcih))
+		return (0);
+
+       if (!(ct->ctf_flags & CTF_FLAGS_CACHED)) {
+                 return (0);
+       }
+
+	orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+
+	if ((orig->dst.protonum != IPPROTO_TCP) && (orig->dst.protonum != IPPROTO_UDP))
+		return (0);
+
+	repl = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+
+#ifdef CONFIG_IPV6
+	v6 = (orig->src.l3num == AF_INET6);
+	ipaddr_sz = (v6) ? sizeof(struct in6_addr) : sizeof(struct in_addr);
+#else
+	v6 = FALSE;
+	ipaddr_sz = sizeof(struct in_addr);
+#endif /* CONFIG_IPV6 */
+
+	memset(&orig_ipct, 0, sizeof(orig_ipct));
+	memcpy(orig_ipct.tuple.sip, &orig->src.u3.ip, ipaddr_sz);
+	memcpy(orig_ipct.tuple.dip, &orig->dst.u3.ip, ipaddr_sz);
+	orig_ipct.tuple.proto = orig->dst.protonum;
+	orig_ipct.tuple.sp = orig->src.u.tcp.port;
+	orig_ipct.tuple.dp = orig->dst.u.tcp.port;
+
+	memset(&repl_ipct, 0, sizeof(repl_ipct));
+	memcpy(repl_ipct.tuple.sip, &repl->src.u3.ip, ipaddr_sz);
+	memcpy(repl_ipct.tuple.dip, &repl->dst.u3.ip, ipaddr_sz);
+	repl_ipct.tuple.proto = repl->dst.protonum;
+	repl_ipct.tuple.sp = repl->src.u.tcp.port;
+	repl_ipct.tuple.dp = repl->dst.u.tcp.port;
+
+	/* If the refresh counter of ipc entry is non zero, it indicates
+	 * that the packet transfer is active and we should not delete
+	 * the conntrack entry.
+	 */
+	if (ct_timeout) {
+		ipct = ctf_ipc_lkup(kcih, &orig_ipct, v6);
+
+		/* Postpone the deletion of ct entry if there are frames
+		 * flowing in this direction.
+		 */
+		if (ipct != NULL) {
+#ifdef BCMFA
+			ctf_live(kcih, ipct, v6);
+#endif
+			if (ipct->live > 0) {
+				ipct->live = 0;
+				ctf_ipc_release(kcih, ipct);
+				ct->timeout.expires = jiffies + ct->expire_jiffies;
+				add_timer(&ct->timeout);
+				return (-1);
+			}
+			ctf_ipc_release(kcih, ipct);
+		}
+
+		ipct = ctf_ipc_lkup(kcih, &repl_ipct, v6);
+
+		if (ipct != NULL) {
+#ifdef BCMFA
+			ctf_live(kcih, ipct, v6);
+#endif
+			if (ipct->live > 0) {
+				ipct->live = 0;
+				ctf_ipc_release(kcih, ipct);
+				ct->timeout.expires = jiffies + ct->expire_jiffies;
+				add_timer(&ct->timeout);
+				return (-1);
+			}
+			ctf_ipc_release(kcih, ipct);
+		}
+	}
+
+	/* If there are no packets over this connection for timeout period
+	 * delete the entries.
+	 */
+	ctf_ipc_delete(kcih, &orig_ipct, v6);
+
+	ctf_ipc_delete(kcih, &repl_ipct, v6);
+
+#ifdef DEBUG
+	printk("%s: Deleting the tuple %x %x %d %d %d\n",
+	       __FUNCTION__, orig->src.u3.ip, orig->dst.u3.ip, orig->dst.protonum,
+	       orig->src.u.tcp.port, orig->dst.u.tcp.port);
+	printk("%s: Deleting the tuple %x %x %d %d %d\n",
+	       __FUNCTION__, repl->dst.u3.ip, repl->src.u3.ip, repl->dst.protonum,
+	       repl->dst.u.tcp.port, repl->src.u.tcp.port);
+#endif
+
+	return (0);
+}
+
+void
+ip_conntrack_ipct_default_fwd_set(uint8 protocol, ctf_fwd_t fwd, uint8 userid)
+{
+	ctf_cfg_request_t req;
+	ctf_fwd_t *f;
+	uint8 *p;
+	uint8 *uid;
+
+	memset(&req, '\0', sizeof(req));
+	req.command_id = CTFCFG_CMD_DEFAULT_FWD_SET;
+	req.size = sizeof(ctf_fwd_t) + sizeof(uint8) + sizeof(uint8);
+	f = (ctf_fwd_t *) req.arg;
+	*f = fwd;
+	p = (req.arg + sizeof(ctf_fwd_t));
+	*p = protocol;
+	uid = (req.arg + sizeof(ctf_fwd_t) + sizeof(uint8));
+	*uid = userid;
+
+	ctf_cfg_req_process(kcih, &req);
+}
+EXPORT_SYMBOL(ip_conntrack_ipct_default_fwd_set);
+
+
+uint32
+ip_conntrack_ipct_resume(struct sk_buff *skb, u_int32_t hooknum,
+                      struct nf_conn *ct, enum ip_conntrack_info ci)
+{
+	struct iphdr *iph;
+	struct tcphdr *tcph;
+	struct nf_conn_help *help;
+	uint8 ipver, protocol;
+#ifdef CONFIG_IPV6
+	struct ipv6hdr *ip6h = NULL;
+#endif /* CONFIG_IPV6 */
+	uint32 *ct_mark_p;
+
+	ctf_cfg_request_t req;
+	ctf_tuple_t tuple, *tp = NULL;
+
+	if ((skb == NULL) || (ct == NULL))
+		return 0;
+
+	/* Check CTF enabled */
+	if (!ip_conntrack_is_ipc_allowed(skb, hooknum))
+		return 0;
+
+	/* We only add cache entires for non-helper connections and at
+	 * pre or post routing hooks.
+	 */
+	help = nfct_help(ct);
+	if ((help && help->helper) || (ct->ctf_flags & CTF_FLAGS_EXCLUDED) ||
+	    ((hooknum != NF_INET_PRE_ROUTING) && (hooknum != NF_INET_POST_ROUTING)))
+		return 0;
+
+	iph = ip_hdr(skb);
+	ipver = iph->version;
+
+	/* Support both IPv4 and IPv6 */
+	if (ipver == 4) {
+		tcph = ((struct tcphdr *)(((__u8 *)iph) + (iph->ihl << 2)));
+		protocol = iph->protocol;
+	}
+#ifdef CONFIG_IPV6
+	else if (ipver == 6) {
+		ip6h = (struct ipv6hdr *)iph;
+		tcph = (struct tcphdr *)ctf_ipc_lkup_l4proto(kcih, ip6h, &protocol);
+		if (tcph == NULL)
+			return 0;
+	}
+#endif /* CONFIG_IPV6 */
+	else
+		return 0;
+
+	/* Only TCP and UDP are supported */
+	if (protocol == IPPROTO_TCP) {
+		/* Add ipc entries for connections in established state only */
+		if ((ci != IP_CT_ESTABLISHED) && (ci != (IP_CT_ESTABLISHED+IP_CT_IS_REPLY)))
+			return 0;
+
+		if (ct->proto.tcp.state >= TCP_CONNTRACK_FIN_WAIT &&
+			ct->proto.tcp.state <= TCP_CONNTRACK_TIME_WAIT)
+			return 0;
+	}
+	else if (protocol != IPPROTO_UDP)
+		return 0;
+
+	memset(&tuple, '\0', sizeof(tuple));
+	if (IPVERSION_IS_4(ipver)) {
+		memcpy(&tuple.src_addr, &iph->saddr, sizeof(uint32));
+		memcpy(&tuple.dst_addr, &iph->daddr, sizeof(uint32));
+		tuple.family = AF_INET;
+#ifdef CONFIG_IPV6
+	}	else {
+		memcpy(&tuple.src_addr, &ip6h->saddr, IPV6_ADDR_LEN);
+		memcpy(&tuple.dst_addr, &ip6h->daddr, IPV6_ADDR_LEN);
+		tuple.family = AF_INET6;
+#endif /* CONFIG_IPV6 */
+	}
+	tuple.src_port = tcph->source;
+	tuple.dst_port = tcph->dest;
+	tuple.protocol = protocol;
+
+#ifdef CONFIG_NF_CONNTRACK_MARK
+	if (ct->mark != 0) {
+		/* To Update Mark */
+		memset(&req, '\0', sizeof(req));
+		req.command_id = CTFCFG_CMD_UPD_MARK;
+		req.size = sizeof(ctf_tuple_t) + sizeof(uint32);
+		tp = (ctf_tuple_t *) req.arg;
+		*tp = tuple;
+		ct_mark_p = (uint32 *)(req.arg + sizeof(ctf_tuple_t));
+		*ct_mark_p =  ct->mark;
+		ctf_cfg_req_process(kcih, &req);
+
+		/* To Update ipct txif */
+		memset(&req, '\0', sizeof(req));
+		req.command_id = CTFCFG_CMD_CHANGE_TXIF_TO_BR;
+		req.size = sizeof(ctf_tuple_t);
+		tp = (ctf_tuple_t *) req.arg;
+		*tp = tuple;
+		ctf_cfg_req_process(kcih, &req);
+	}
+#endif /* CONFIG_NF_CONNTRACK_MARK */
+
+	/* To Resume */
+	memset(&req, '\0', sizeof(req));
+	req.command_id = CTFCFG_CMD_RESUME;
+	req.size = sizeof(ctf_tuple_t);
+	tp = (ctf_tuple_t *) req.arg;
+	*tp = tuple;
+	ctf_cfg_req_process(kcih, &req);
+	return req.status;
+}
+EXPORT_SYMBOL(ip_conntrack_ipct_resume);
+#endif /* HNDCTF */
+
+
 static int nf_conntrack_hash_rnd_initted;
 static unsigned int nf_conntrack_hash_rnd;
 
-static u_int32_t __hash_conntrack(const struct nf_conntrack_tuple *tuple,
+static u_int32_t BCMFASTPATH_HOST __hash_conntrack(const struct nf_conntrack_tuple *tuple,
 				  u16 zone, unsigned int size, unsigned int rnd)
 {
 	unsigned int n;
@@ -152,10 +1055,10 @@ nf_ct_invert_tuple(struct nf_conntrack_tuple *inverse,
 {
 	memset(inverse, 0, sizeof(*inverse));
 
-	inverse->src.l3num = orig->src.l3num;
 	if (l3proto->invert_tuple(inverse, orig) == 0)
 		return false;
 
+        inverse->src.l3num = orig->src.l3num;
 	inverse->dst.dir = !orig->dst.dir;
 
 	inverse->dst.protonum = orig->dst.protonum;
@@ -185,6 +1088,9 @@ destroy_conntrack(struct nf_conntrack *nfct)
 	NF_CT_ASSERT(atomic_read(&nfct->use) == 0);
 	NF_CT_ASSERT(!timer_pending(&ct->timeout));
 
+#ifdef HNDCTF
+	ip_conntrack_ipct_delete(ct, 0);
+#endif /* HNDCTF*/
 	/* To make sure we don't get any weird locking issues here:
 	 * destroy_conntrack() MUST NOT be called with a write lock
 	 * to nf_conntrack_lock!!! -HW */
@@ -272,6 +1178,13 @@ EXPORT_SYMBOL_GPL(nf_ct_insert_dying_list);
 static void death_by_timeout(unsigned long ul_conntrack)
 {
 	struct nf_conn *ct = (void *)ul_conntrack;
+#ifdef HNDCTF
+	/* If negative error is returned it means the entry hasn't
+	 * timed out yet.
+	 */
+	if (ip_conntrack_ipct_delete(ct, jiffies >= ct->timeout.expires ? 1 : 0) != 0)
+		return;
+#endif /* HNDCTF */
 
 	if (!test_bit(IPS_DYING_BIT, &ct->status) &&
 	    unlikely(nf_conntrack_event(IPCT_DESTROY, ct) < 0)) {
@@ -292,7 +1205,7 @@ static void death_by_timeout(unsigned long ul_conntrack)
  * OR
  * - Caller must lock nf_conntrack_lock before calling this function
  */
-struct nf_conntrack_tuple_hash *
+struct nf_conntrack_tuple_hash * BCMFASTPATH_HOST
 __nf_conntrack_find(struct net *net, u16 zone,
 		    const struct nf_conntrack_tuple *tuple)
 {
@@ -330,7 +1243,7 @@ begin:
 EXPORT_SYMBOL_GPL(__nf_conntrack_find);
 
 /* Find a connection corresponding to a tuple. */
-struct nf_conntrack_tuple_hash *
+struct nf_conntrack_tuple_hash * BCMFASTPATH_HOST
 nf_conntrack_find_get(struct net *net, u16 zone,
 		      const struct nf_conntrack_tuple *tuple)
 {
@@ -557,6 +1470,10 @@ static noinline int early_drop(struct net *net, unsigned int hash)
 
 	if (!ct)
 		return dropped;
+
+#ifdef HNDCTF
+	ip_conntrack_ipct_delete(ct, 0);
+#endif /* HNDCTF */
 
 	if (del_timer(&ct->timeout)) {
 		death_by_timeout((unsigned long)ct);
@@ -800,7 +1717,7 @@ resolve_normal_ct(struct net *net, struct nf_conn *tmpl,
 	return ct;
 }
 
-unsigned int
+unsigned int BCMFASTPATH_HOST
 nf_conntrack_in(struct net *net, u_int8_t pf, unsigned int hooknum,
 		struct sk_buff *skb)
 {
@@ -947,6 +1864,9 @@ void __nf_ct_refresh_acct(struct nf_conn *ct,
 
 	/* If not in hash table, timer will not be active yet */
 	if (!nf_ct_is_confirmed(ct)) {
+#ifdef HNDCTF
+		ct->expire_jiffies = extra_jiffies;
+#endif /* HNDCTF */
 		ct->timeout.expires = extra_jiffies;
 	} else {
 		unsigned long newtime = jiffies + extra_jiffies;
@@ -955,6 +1875,9 @@ void __nf_ct_refresh_acct(struct nf_conn *ct,
 		   HZ jiffies from the old timeout. Need del_timer for race
 		   avoidance (may already be dying). */
 		if (newtime - ct->timeout.expires >= HZ)
+#ifdef HNDCTF
+			ct->expire_jiffies = extra_jiffies;
+#endif /* HNDCTF */
 			mod_timer_pending(&ct->timeout, newtime);
 	}
 
@@ -1111,6 +2034,9 @@ void nf_ct_iterate_cleanup(struct net *net,
 	unsigned int bucket = 0;
 
 	while ((ct = get_next_corpse(net, iter, data, &bucket)) != NULL) {
+#ifdef HNDCTF
+		ip_conntrack_ipct_delete(ct, 0);
+#endif /* HNDCTF */
 		/* Time to push up daises... */
 		if (del_timer(&ct->timeout))
 			death_by_timeout((unsigned long)ct);

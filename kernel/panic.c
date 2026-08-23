@@ -48,6 +48,179 @@ static long no_blink(int state)
 long (*panic_blink)(int state);
 EXPORT_SYMBOL(panic_blink);
 
+#ifdef CONFIG_CRASHLOG
+void  nvram_store_crash(void);
+#endif
+/* AirTies Start */
+#if defined(CONFIG_AIR_CRASH_LOG)
+
+#include <asm/cacheflush.h>
+#include <linux/fs.h>
+#include <linux/proc_fs.h>
+#include <linux/uaccess.h>
+
+void * __get_crash_addr(void);
+unsigned int __get_crash_size(void);
+void  __bcm_l2x0_clean_range(unsigned long start, unsigned long end);
+unsigned air_read_log_buf (char *buf, unsigned int len);
+static ssize_t crash_read_proc(struct file *file, char __user *buf, size_t len, loff_t *offset);
+
+#define AIR_CRASH_LOG_MAGIC_0 0x00416972
+#define AIR_CRASH_LOG_MAGIC_1 0x54696573
+
+#ifndef FW_BUILD_VERSION
+#define FW_BUILD_VERSION "Unknown"
+#endif
+
+typedef struct {
+	uint32_t magic[2];
+	uint32_t len;
+	uint32_t crc;
+	uint8_t log[0];
+} crash_mem_t;
+
+static struct file_operations kernel_crash_log_fops = {
+	.read = crash_read_proc
+};
+
+static void *kernel_crash_log_base = NULL;
+static int kernel_crash_len = 0;
+
+static unsigned int crash_crc32(unsigned char const *p, unsigned int len)
+{
+	int i;
+	unsigned int crc = 0;
+	while (len--) {
+		crc ^= *p++;
+		for (i = 0; i < 8; i++)
+			crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+	}
+	return crc;
+}
+
+void  __store_crash(void)
+{
+	volatile void *crash_addr = (volatile void *)__get_crash_addr();
+	unsigned int crash_size = __get_crash_size();
+	crash_mem_t *crash = (crash_mem_t *)crash_addr;
+	dma_addr_t physAddr;
+	struct page *page, *pend;
+
+	char *fw_version = "FW:"FW_BUILD_VERSION;
+	int fw_version_len = strlen(fw_version);
+
+	crash->magic[0] = AIR_CRASH_LOG_MAGIC_0;
+	crash->magic[1] = AIR_CRASH_LOG_MAGIC_1;
+
+	memcpy(crash->log, fw_version, fw_version_len);
+	crash->len += fw_version_len;
+
+	crash->log[crash->len] = '\n';
+	crash->len++;
+
+	crash->len += air_read_log_buf(&crash->log[crash->len], crash_size-sizeof(crash_mem_t)-fw_version_len-1);
+	crash->crc = crash_crc32(crash->log, crash->len);
+
+	__flush_icache_all();
+
+	pend = virt_to_page(crash_addr + crash_size);
+	for (page = virt_to_page(crash_addr); page <= pend; page++)
+		flush_dcache_page(page);
+
+	physAddr = virt_to_phys((void *)crash_addr);
+	outer_clean_range(physAddr, physAddr + crash_size);
+	__bcm_l2x0_clean_range(physAddr, physAddr + crash_size);
+}
+
+void air_store_crash(void)
+{
+	__store_crash();
+}
+
+EXPORT_SYMBOL(air_store_crash);
+
+static ssize_t crash_read_proc(struct file *file, char __user *buf, size_t len, loff_t *offset)
+{
+	loff_t pos = *offset;
+	ssize_t count;
+	char *p = (char *)kernel_crash_log_base;
+	unsigned int plen;
+
+	if (buf == NULL)
+		return 0;
+
+	plen = kernel_crash_len;
+	if (pos >= plen)
+		return 0;
+
+	count = min(len, (size_t)(plen - pos));
+	if (copy_to_user(buf, p + pos, count)) {
+		pr_err("%s: copy to user failed\n", __func__);
+		return -EFAULT;
+	}
+
+	*offset += count;
+	return count;
+}
+
+static int __init air_crash_log_init(void)
+{
+	volatile unsigned int *crash_addr = (volatile unsigned int *)__get_crash_addr();
+	unsigned int crash_size = __get_crash_size();
+	crash_mem_t *crash = (crash_mem_t *) crash_addr;
+	struct proc_dir_entry *ptr;
+	char *buf;
+	int crc;
+	char log_start[512], llen;
+
+	if (crash->magic[0] != AIR_CRASH_LOG_MAGIC_0 || crash->magic[1] != AIR_CRASH_LOG_MAGIC_1 || crash->len > (crash_size-sizeof(crash_mem_t)))
+	{
+		goto bail;
+	}
+
+	if (crash->len == 0 || crash->len > crash_size)
+	{
+		goto bail;
+	}
+
+	crc = crash_crc32(crash->log, crash->len);
+
+	llen = snprintf(log_start, sizeof(log_start), "<kernel crash crc %08x =? %08x len:%d crash_size:%d>\n", crc, crash->crc, crash->len, crash_size);
+
+	buf = kmalloc(crash->len + 2 + llen, GFP_KERNEL);
+	if (buf == NULL)
+	{
+		printk(KERN_WARNING "unable to malloc mem for crash\n");
+		goto bail;
+	}
+
+	memcpy(buf, log_start, llen);
+	memcpy((char*)(buf+llen), crash->log, crash->len);
+	buf[crash->len + llen] = '\n';
+	buf[crash->len + llen + 1] = '\0';
+	kernel_crash_len = crash->len + 2 + llen;
+
+	ptr = create_proc_entry("kernel_crash_log", S_IFREG | S_IRUGO, NULL);
+	if (!ptr)
+	{
+		printk(KERN_WARNING "unable to create /proc/kernel_crash_log\n");
+		kfree(buf);
+		goto bail;
+	}
+	kernel_crash_log_base = buf;
+
+	ptr->proc_fops = &kernel_crash_log_fops;
+
+bail:
+	crash->magic[0] = 0;
+	crash->magic[1] = 0;
+	crash->len = 0;
+	memset(crash->log, '?', (crash_size - sizeof(crash_addr)));
+	return 0;
+}
+late_initcall(air_crash_log_init);
+#endif /* AIR_CRASH_LOG */
+/* AirTies End */
 /**
  *	panic - halt the system
  *	@fmt: The text string to print
@@ -79,6 +252,11 @@ NORET_TYPE void panic(const char * fmt, ...)
 #ifdef CONFIG_DEBUG_BUGVERBOSE
 	dump_stack();
 #endif
+/* AirTies Start */
+#if defined(CONFIG_AIR_CRASH_LOG)
+	__store_crash();
+#endif /* AIR_CRASH_LOG */
+/* AirTies End */
 
 	/*
 	 * If we have crashed and we have a crash kernel loaded let it handle
@@ -99,6 +277,10 @@ NORET_TYPE void panic(const char * fmt, ...)
 	atomic_notifier_call_chain(&panic_notifier_list, 0, buf);
 
 	bust_spinlocks(0);
+
+#ifdef CONFIG_CRASHLOG
+	nvram_store_crash();
+#endif
 
 	if (!panic_blink)
 		panic_blink = no_blink;

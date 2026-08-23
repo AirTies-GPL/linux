@@ -28,6 +28,14 @@
 
 /*-------------------------------------------------------------------------*/
 
+#include <bcmutils.h>
+#include <siutils.h>
+#include <bcmdefs.h>
+#include <bcmdevs.h>
+/* Global SB handle */
+extern si_t *bcm947xx_sih;
+#define sih bcm947xx_sih
+
 #define	PORT_WAKE_BITS	(PORT_WKOC_E|PORT_WKDISC_E|PORT_WKCONN_E)
 
 #ifdef	CONFIG_PM
@@ -671,7 +679,6 @@ ehci_hub_status_data (struct usb_hcd *hcd, char *buf)
 			status = STS_PCD;
 		}
 	}
-	/* FIXME autosuspend idle root hubs */
 	spin_unlock_irqrestore (&ehci->lock, flags);
 	return status ? retval : 0;
 }
@@ -695,21 +702,20 @@ ehci_hub_descriptor (
 	desc->bDescLength = 7 + 2 * temp;
 
 	/* two bitmaps:  ports removable, and usb 1.0 legacy PortPwrCtrlMask */
-	memset (&desc->bitmap [0], 0, temp);
-	memset (&desc->bitmap [temp], 0xff, temp);
+	memset(&desc->u.hs.DeviceRemovable[0], 0, temp);
+	memset(&desc->u.hs.DeviceRemovable[temp], 0xff, temp);
 
 	temp = 0x0008;			/* per-port overcurrent reporting */
 	if (HCS_PPC (ehci->hcs_params))
 		temp |= 0x0001;		/* per-port power control */
 	else
 		temp |= 0x0002;		/* no power switching */
-#if 0
-// re-enable when we support USB_PORT_FEAT_INDICATOR below.
-	if (HCS_INDICATOR (ehci->hcs_params))
-		temp |= 0x0080;		/* per-port indicators (LEDs) */
-#endif
 	desc->wHubCharacteristics = cpu_to_le16(temp);
 }
+
+#define PORT_USB20(x) (((x) & (3 << 10)) == (1 << 11))	/* USB 2.0 device */
+#define SET_PORT_USB20(x) ((((x) & (0xf3ff))) | (1 << 11))	/* Set USB 2.0 device */
+static u32 port_connected = 0;
 
 /*-------------------------------------------------------------------------*/
 
@@ -731,12 +737,6 @@ static int ehci_hub_control (
 	int		retval = 0;
 	unsigned	selector;
 
-	/*
-	 * FIXME:  support SetPortFeatures USB_PORT_FEAT_INDICATOR.
-	 * HCS_INDICATOR may say we can change LEDs to off/amber/green.
-	 * (track current state ourselves) ... blink for diagnostics,
-	 * power, "this is the one", etc.  EHCI spec supports this.
-	 */
 
 	if (ehci->has_hostpc)
 		hostpc_reg = (u32 __iomem *)((u8 *)ehci->regs
@@ -845,6 +845,24 @@ static int ehci_hub_control (
 		status = 0;
 		temp = ehci_readl(ehci, status_reg);
 
+		if ((BCM53573_CHIP(sih->chip)) &&
+			(CHIPREV(sih->chiprev) == 0) && (wIndex == 0)) {
+			if (port_connected) {
+				if (temp & PORT_CSC) {
+					port_connected = 0;
+				} else {
+					temp |= PORT_CONNECT;
+				}
+			} else {
+				if ((temp & PORT_CSC) || (temp & PORT_CONNECT) ||
+					PORT_USB20(temp)) {
+					temp |= PORT_CONNECT;
+					temp = SET_PORT_USB20(temp);
+					port_connected = 1;
+					mdelay(10);
+				}
+			}
+		}
 		// wPortChange bits
 		if (temp & PORT_CSC)
 			status |= USB_PORT_STAT_C_CONNECTION << 16;
@@ -929,6 +947,10 @@ static int ehci_hub_control (
 			/* see what we found out */
 			temp = check_reset_complete (ehci, wIndex, status_reg,
 					ehci_readl(ehci, status_reg));
+			if ((BCM53573_CHIP(sih->chip)) &&
+			 (CHIPREV(sih->chiprev) == 0) && port_connected && (wIndex == 0)) {
+				temp |= PORT_CONNECT;
+			}
 		}
 
 		if (!(temp & (PORT_RESUME|PORT_RESET)))

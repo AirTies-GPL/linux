@@ -33,7 +33,13 @@
  * coelesce naturally under reasonable reclaim pressure and those which
  * will not.
  */
+/* AirTies Start */
+#ifdef CONFIG_AIR_PAGE_ALLOC_COSTLY_ORDER
+#define PAGE_ALLOC_COSTLY_ORDER CONFIG_AIR_PAGE_ALLOC_COSTLY_ORDER
+#else
 #define PAGE_ALLOC_COSTLY_ORDER 3
+#endif /* CONFIG_AIR_PAGE_ALLOC_COSTLY_ORDER */
+/* AirTies End */
 
 #define MIGRATE_UNMOVABLE     0
 #define MIGRATE_RECLAIMABLE   1

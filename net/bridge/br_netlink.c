@@ -183,6 +183,11 @@ static int br_rtm_setlink(struct sk_buff *skb,  struct nlmsghdr *nlh, void *arg)
 
 	p->state = new_state;
 	br_log_state(p);
+
+/* AirTies Start */
+	br_ifinfo_notify(RTM_NEWLINK, p);
+/* AirTies End */
+
 	return 0;
 }
 
@@ -202,4 +207,3 @@ void __exit br_netlink_fini(void)
 {
 	rtnl_unregister_all(PF_BRIDGE);
 }
-

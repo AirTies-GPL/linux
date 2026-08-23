@@ -96,6 +96,11 @@ static void br_forward_delay_timer_expired(unsigned long arg)
 			br_topology_change_detection(br);
 	}
 	br_log_state(p);
+
+/* AirTies Start */
+	br_ifinfo_notify(RTM_NEWLINK, p);
+/* AirTies End */
+
 	spin_unlock(&br->lock);
 }
 

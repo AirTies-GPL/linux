@@ -305,7 +305,11 @@ struct power_entry {
 	u64	cpu_id;
 };
 
-#define TASK_COMM_LEN 16
+/* AirTies Start */
+//#define TASK_COMM_LEN 16
+#define TASK_COMM_LEN 20
+/* AirTies End */
+
 struct wakeup_entry {
 	struct trace_entry te;
 	char comm[TASK_COMM_LEN];
@@ -532,16 +536,6 @@ static void end_sample_processing(void)
 		memset(pwr, 0, sizeof(struct power_event));
 
 		/* C state */
-#if 0
-		pwr->state = cpus_cstate_state[cpu];
-		pwr->start_time = cpus_cstate_start_times[cpu];
-		pwr->end_time = last_time;
-		pwr->cpu = cpu;
-		pwr->type = CSTATE;
-		pwr->next = power_events;
-
-		power_events = pwr;
-#endif
 		/* P state */
 
 		pwr = malloc(sizeof(struct power_event));

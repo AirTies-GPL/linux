@@ -154,6 +154,8 @@ obj-$(CONFIG_QLA3XXX) += qla3xxx.o
 obj-$(CONFIG_QLCNIC) += qlcnic/
 obj-$(CONFIG_QLGE) += qlge/
 
+obj-$(CONFIG_TITAN_GE) += titan_mdio.o titan_ge.o
+
 obj-$(CONFIG_PPP) += ppp_generic.o
 obj-$(CONFIG_PPP_ASYNC) += ppp_async.o
 obj-$(CONFIG_PPP_SYNC_TTY) += ppp_synctty.o
@@ -275,6 +277,18 @@ obj-$(CONFIG_USB_HSO)		+= usb/
 obj-$(CONFIG_USB_USBNET)        += usb/
 obj-$(CONFIG_USB_ZD1201)        += usb/
 obj-$(CONFIG_USB_IPHETH)        += usb/
+
+#
+# Broadcom HND devices
+#
+obj-$(CONFIG_HND) += hnd/
+obj-$(CONFIG_BCM_CTF) += ctf/
+obj-$(CONFIG_DHDAP) += dhd/
+obj-$(CONFIG_DPSTA) += dpsta/
+obj-$(CONFIG_ET) += et/
+obj-$(CONFIG_BCM57XX) += bcm57xx/
+obj-$(CONFIG_WL) += wl/
+obj-$(CONFIG_EMF) += emf/ igs/
 
 obj-$(CONFIG_WLAN) += wireless/
 obj-$(CONFIG_NET_TULIP) += tulip/

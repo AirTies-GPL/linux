@@ -211,7 +211,10 @@ static inline int notifier_to_errno(int ret)
 #define NETDEV_UNREGISTER_BATCH 0x0011
 #define NETDEV_BONDING_DESLAVE  0x0012
 #define NETDEV_NOTIFY_PEERS	0x0013
-
+/* AirTies Start */
+#define NETDEV_BRIDGE_ADDIF	0x0100
+#define NETDEV_BRIDGE_DELIF	0x0101
+/* AirTies End */
 #define SYS_DOWN	0x0001	/* Notify of system down */
 #define SYS_RESTART	SYS_DOWN
 #define SYS_HALT	0x0002	/* Notify of system halt */

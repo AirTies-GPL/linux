@@ -9,7 +9,7 @@ source "lib/Kconfig.debug"
 config FRAME_POINTER
 	bool
 	depends on !THUMB2_KERNEL
-	default y if !ARM_UNWIND
+	default y if !ARM_UNWIND || FUNCTION_GRAPH_TRACER
 	help
 	  If you say N here, the resulting kernel will be slightly smaller and
 	  faster. However, if neither FRAME_POINTER nor ARM_UNWIND are enabled,
@@ -26,6 +26,11 @@ config ARM_UNWIND
 	  compiler. The resulting kernel image is slightly bigger but
 	  the performance is not affected. Currently, this feature
 	  only works with EABI compilers. If unsure say Y.
+
+config OLD_MCOUNT
+	bool
+	depends on FUNCTION_TRACER && FRAME_POINTER
+	default y
 
 config DEBUG_USER
 	bool "Verbose user fault messages"

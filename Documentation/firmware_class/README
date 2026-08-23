@@ -105,4 +105,3 @@
    And the same device can be needed to access the filesystem or not depending
    on the setup, so I think that the choice on what firmware to make
    persistent should be left to userspace.
-

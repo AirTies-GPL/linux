@@ -82,6 +82,64 @@ static int get_fdb_entries(struct net_bridge *br, void __user *userbuf,
 	return num;
 }
 
+/* AirTies Start */
+#if defined(CONFIG_AIR_ADD_DEL_BRIDGE_FDB_ENTRY)
+/* called with RTNL */
+static int add_del_fdb_entry(struct net_bridge *br, void __user *userbuf,
+			     unsigned long maxnum, int ifindex, int add_del)
+{
+	struct net_device *dev;
+	unsigned char *pmac = NULL;
+	int size, ret = 0;
+	struct net_bridge_port *port;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+
+	if (ifindex) {
+		/* fdb entry will be added on behalf of an enslaved interface */
+		dev = dev_get_by_index(dev_net(br->dev), ifindex);
+		if (!dev)
+			return -EINVAL;
+		port = br_port_get_rcu(dev);
+		if (!port) {
+			dev_put(dev);
+			return -EINVAL;
+		}
+	}
+	else {
+		port = NULL;
+		dev = NULL;
+	}
+
+	size = maxnum * ETH_ALEN;
+	pmac = kmalloc(size, GFP_KERNEL);
+	if (!pmac) {
+		if (dev)
+			dev_put(dev);
+		return -ENOMEM;
+	}
+	if (copy_from_user(pmac, userbuf, size)) {
+		kfree(pmac);
+		if (dev)
+			dev_put(dev);
+		return -EFAULT;
+	}
+
+	if (add_del)
+		ret = br_fdb_insert(br, port, pmac);
+	else
+		ret = br_fdb_delete(br, port, pmac);
+
+	kfree(pmac);
+	if (dev)
+		dev_put(dev);
+
+	return ret;
+}
+#endif /* CONFIG_AIR_ADD_DEL_BRIDGE_FDB_ENTRY */
+/* AirTies End */
+
 /* called with RTNL */
 static int add_del_if(struct net_bridge *br, int ifindex, int isadd)
 {
@@ -99,6 +157,11 @@ static int add_del_if(struct net_bridge *br, int ifindex, int isadd)
 		ret = br_add_if(br, dev);
 	else
 		ret = br_del_if(br, dev);
+
+/* AirTies Start */
+	if (ret == 0)
+		call_netdevice_notifiers((isadd) ? NETDEV_BRIDGE_ADDIF : NETDEV_BRIDGE_DELIF, dev);
+/* AirTies End */
 
 	return ret;
 }
@@ -311,8 +374,19 @@ static int old_dev_ioctl(struct net_device *dev, struct ifreq *rq, int cmd)
 	case BRCTL_GET_FDB_ENTRIES:
 		return get_fdb_entries(br, (void __user *)args[1],
 				       args[2], args[3]);
-	}
 
+/* AirTies Start */
+#if defined(CONFIG_AIR_ADD_DEL_BRIDGE_FDB_ENTRY)
+	case BRCTL_ADD_FDB_ENTRY:
+		return add_del_fdb_entry(br, (void __user *)args[1],
+					 args[2], args[3], 1);
+	case BRCTL_DEL_FDB_ENTRY:
+		return add_del_fdb_entry(br, (void __user *)args[1],
+					 args[2], args[3], 0);
+#endif /* CONFIG_AIR_ADD_DEL_BRIDGE_FDB_ENTRY */
+/* AirTies End */
+
+	}
 	return -EOPNOTSUPP;
 }
 

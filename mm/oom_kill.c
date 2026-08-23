@@ -32,6 +32,18 @@
 #include <linux/mempolicy.h>
 #include <linux/security.h>
 
+/* AirTies Start */
+#include <linux/slab.h>
+#include <linux/delay.h>
+#include <linux/backing-dev.h>
+#include <linux/interrupt.h>
+
+extern int min_free_kbytes;
+extern int air_oom_min_free_kbytes_watermark;
+extern void machine_restart(char *cmd);
+extern void task_mem(struct seq_file *m, struct mm_struct *mm);
+/* AirTies End */
+
 int sysctl_panic_on_oom;
 int sysctl_oom_kill_allocating_task;
 int sysctl_oom_dump_tasks = 1;
@@ -298,8 +310,25 @@ static struct task_struct *select_bad_process(unsigned int *ppoints,
 	for_each_process(p) {
 		unsigned int points;
 
+/* AirTies Start */
+		// only allow the below task(s) to be a candidate
+		if ((strcmp(p->comm, "app_enrollee") != 0) &&
+			(strcmp(p->comm, "app_configurator") != 0) &&
+			(strcmp(p->comm, "air-cloud-agent") != 0) &&
+			(strcmp(p->comm, "steer-daemon") != 0) &&
+			(strcmp(p->comm, "l2fxd") != 0) &&
+			(strcmp(p->comm, "rm-daemon") != 0) &&
+			(strcmp(p->comm, "avahi-daemon") != 0) &&
+			(strcmp(p->comm, "parental-control") != 0)) {
+				continue;
+		}
+
+		if (p->exit_state)
+			continue;
+
 		if (oom_unkillable_task(p, mem, nodemask))
 			continue;
+/* AirTies End */
 
 		/*
 		 * This task already has access to memory reserves and is
@@ -323,6 +352,7 @@ static struct task_struct *select_bad_process(unsigned int *ppoints,
 		 * the process of exiting and releasing its resources.
 		 * Otherwise we could get an easy OOM deadlock.
 		 */
+
 		if (thread_group_empty(p) && (p->flags & PF_EXITING) && p->mm) {
 			if (p != current)
 				return ERR_PTR(-1UL);
@@ -415,6 +445,7 @@ static int oom_kill_task(struct task_struct *p, struct mem_cgroup *mem)
 
 
 	set_tsk_thread_flag(p, TIF_MEMDIE);
+
 	force_sig(SIGKILL, p);
 
 	/*
@@ -629,6 +660,98 @@ static void clear_system_oom(void)
 	spin_unlock(&zone_scan_lock);
 }
 
+/* AirTies Start */
+static struct timer_list air_mem_congestion_timer;
+#define K(x) ((x) << (PAGE_SHIFT-10))
+
+static void air_panic()
+{
+	air_dump_mem_info();
+	air_dump_tasks_info();
+
+	// now reboot
+	msleep(1000);
+	machine_restart("");
+}
+
+static int air_may_panic()
+{
+	struct zone *zone;
+	unsigned long free_total = 0;
+
+	for_each_populated_zone(zone) {
+		free_total += K(zone_page_state(zone, NR_FREE_PAGES));
+	}
+
+	if (free_total <=  air_oom_min_free_kbytes_watermark) {
+		air_panic();
+		return 1;
+	}
+
+	return 0;
+}
+
+static void air_mem_congestion_entry()
+{
+	disable_irq_nosync(163);
+	disable_irq_nosync(169);
+	preempt_disable();
+}
+
+static void air_mem_congestion_exit()
+{
+	preempt_enable();
+	enable_irq(169);
+	enable_irq(163);
+}
+
+void air_mem_congestion_timer_callback(unsigned long data)
+{
+	struct zone *zone;
+	unsigned long free_total = 0;
+	unsigned long original_min_free_kbytes = data;
+
+	for_each_populated_zone(zone) {
+		free_total += K(zone_page_state(zone, NR_FREE_PAGES));
+	}
+
+	if (free_total > original_min_free_kbytes) {
+		min_free_kbytes = original_min_free_kbytes;
+		setup_per_zone_wmarks();
+		del_timer(&air_mem_congestion_timer);
+
+		printk("recovered an oom: free_total=%lu active_min_free_kbytes=%d\n",
+			free_total,
+			min_free_kbytes);
+	} else {
+		mod_timer(&air_mem_congestion_timer, jiffies + msecs_to_jiffies(1000));
+	}
+}
+
+static int air_out_of_memory(struct task_struct *p, gfp_t gfp_mask, int order,
+			struct mem_cgroup *mem, const nodemask_t *nodemask)
+{
+	// panic if our watermark did not help
+	if (air_may_panic()) {
+		return 1;
+	}
+
+	air_mem_congestion_entry();
+	if (!del_timer(&air_mem_congestion_timer)) {
+		init_timer(&air_mem_congestion_timer);
+		setup_timer(&air_mem_congestion_timer, air_mem_congestion_timer_callback, min_free_kbytes);
+		mod_timer(&air_mem_congestion_timer, jiffies + msecs_to_jiffies(1000));
+	}
+
+	// switch to the congestion watermark
+	min_free_kbytes = air_oom_min_free_kbytes_watermark;
+	setup_per_zone_wmarks();
+	air_mem_congestion_exit();
+
+	return 0;
+}
+/* AirTies End */
+
 /**
  * out_of_memory - kill the "best" process when we run out of memory
  * @zonelist: zonelist pointer
@@ -700,6 +823,11 @@ retry:
 	/* Found nothing?!?! Either we hang forever, or we panic. */
 	if (!p) {
 		dump_header(NULL, gfp_mask, order, NULL, mpol_mask);
+	/* AirTies Start */
+		pr_err("out of memory but no killable processes, trying to survive...\n");
+		if (!air_out_of_memory(p, gfp_mask, order, NULL, mpol_mask))
+			goto out;
+	/* AirTies End */
 		read_unlock(&tasklist_lock);
 		panic("Out of memory and no killable processes...\n");
 	}
@@ -707,6 +835,7 @@ retry:
 	if (oom_kill_process(p, gfp_mask, order, points, totalpages, NULL,
 				nodemask, "Out of memory"))
 		goto retry;
+
 	killed = 1;
 out:
 	read_unlock(&tasklist_lock);

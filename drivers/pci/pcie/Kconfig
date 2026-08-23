@@ -4,6 +4,7 @@
 config PCIEPORTBUS
 	bool "PCI Express support"
 	depends on PCI
+	default y
 	help
 	  This automatically enables PCI Express Port Bus support. Users can
 	  choose Native Hot-Plug support, Advanced Error Reporting support,
@@ -55,6 +56,14 @@ config PCIEASPM_DEBUG
 	  This enables PCI Express ASPM debug support. It will add per-device
 	  interface to control ASPM.
 
+config PCIEASPM_EXTERNAL_CTRL
+	bool "External Control PCI Express ASPM"
+	depends on PCIEASPM
+	default n
+	help
+	  This enables PCI Express ASPM control support from other drivers. It will add per-device
+	  interface to control ASPM.
+ 
 config PCIE_PME
 	def_bool y
 	depends on PCIEPORTBUS && PM_RUNTIME && EXPERIMENTAL && ACPI

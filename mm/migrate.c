@@ -36,6 +36,10 @@
 
 #include "internal.h"
 
+/* AirTies Start */
+#include <asm/tlbflush.h>
+/* AirTies End */
+
 #define lru_to_page(_head) (list_entry((_head)->prev, struct page, lru))
 
 /*

@@ -164,10 +164,19 @@ void br_transmit_config(struct net_bridge_port *p)
 	else {
 		struct net_bridge_port *root
 			= br_get_port(br, br->root_port);
-		bpdu.message_age = br->max_age
-			- (root->message_age_timer.expires - jiffies)
-			+ MESSAGE_AGE_INCR;
+/* AirTies Start */
+		bpdu.message_age = (jiffies - root->designated_age) + MESSAGE_AGE_INCR;
+
+		if (bpdu.message_age < 0)
+		{
+		/*	br_info(p->br, "port %u(%s) Fixing negative message age %i to 1\n",
+					(unsigned) p->port_no, p->dev->name,
+					bpdu.message_age);
+		*/
+			bpdu.message_age = 1;
+		}
 	}
+/* AirTies End */
 	bpdu.max_age = br->max_age;
 	bpdu.hello_time = br->hello_time;
 	bpdu.forward_delay = br->forward_delay;
@@ -189,9 +198,12 @@ static inline void br_record_config_information(struct net_bridge_port *p,
 	p->designated_cost = bpdu->root_path_cost;
 	p->designated_bridge = bpdu->bridge_id;
 	p->designated_port = bpdu->port_id;
+/* AirTies Start */
+	p->designated_age = jiffies - bpdu->message_age;
 
 	mod_timer(&p->message_age_timer, jiffies
-		  + (p->br->max_age - bpdu->message_age));
+		  + (bpdu->max_age - bpdu->message_age));
+/* AirTies End */
 }
 
 /* called under bridge lock */
@@ -303,9 +315,11 @@ void br_topology_change_detection(struct net_bridge *br)
 		isroot ? "propagating" : "sending tcn bpdu");
 
 	if (isroot) {
+/* AirTies Start */
 		br->topology_change = 1;
 		mod_timer(&br->topology_change_timer, jiffies
 			  + br->bridge_forward_delay + br->bridge_max_age);
+/* AirTies End */
 	} else if (!br->topology_change_detected) {
 		br_transmit_tcn(br);
 		mod_timer(&br->tcn_timer, jiffies + br->bridge_hello_time);
@@ -363,6 +377,10 @@ static void br_make_blocking(struct net_bridge_port *p)
 
 		p->state = BR_STATE_BLOCKING;
 		br_log_state(p);
+/* AirTies Start */
+		br_ifinfo_notify(RTM_NEWLINK, p);
+/* AirTies End */
+
 		del_timer(&p->forward_delay_timer);
 	}
 }
@@ -388,6 +406,10 @@ static void br_make_forwarding(struct net_bridge_port *p)
 	br_multicast_enable_port(p);
 
 	br_log_state(p);
+
+/* AirTies Start */
+	br_ifinfo_notify(RTM_NEWLINK, p);
+/* AirTies End */
 
 	if (br->forward_delay != 0)
 		mod_timer(&p->forward_delay_timer, jiffies + br->forward_delay);

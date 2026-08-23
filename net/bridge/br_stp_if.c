@@ -86,6 +86,10 @@ void br_stp_enable_port(struct net_bridge_port *p)
 	br_init_port(p);
 	br_port_state_selection(p->br);
 	br_log_state(p);
+
+/* AirTies Start */
+	br_ifinfo_notify(RTM_NEWLINK, p);
+/* AirTies End */
 }
 
 /* called under bridge lock */
@@ -95,6 +99,10 @@ void br_stp_disable_port(struct net_bridge_port *p)
 	int wasroot;
 
 	br_log_state(p);
+
+/* AirTies Start */
+	br_ifinfo_notify(RTM_NEWLINK, p);
+/* AirTies End */
 
 	wasroot = br_is_root_bridge(br);
 	br_become_designated_port(p);

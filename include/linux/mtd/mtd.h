@@ -1,3 +1,4 @@
+/* Modified by Broadcom Corp. Portions Copyright (c) Broadcom Corp, 2012. */
 /*
  * Copyright © 1999-2010 David Woodhouse <dwmw2@infradead.org> et al.
  *
@@ -128,7 +129,18 @@ struct mtd_info {
 	 * 1 or larger.
 	 */
 	uint32_t writesize;
-
+/* AirTies Start */
+	/*
+	 * Size of the write buffer used by the MTD. MTD devices having a write
+	 * buffer can write multiple writesize chunks at a time. E.g. while
+	 * writing 4 * writesize bytes to a device with 2 * writesize bytes
+	 * buffer the MTD driver can (but doesn't have to) do 2 writesize
+	 * operations, but not 4. Currently, all NANDs have writebufsize
+	 * equivalent to writesize (NAND page size). Some NOR flashes do have
+	 * writebufsize greater than writesize.
+	 */
+	uint32_t writebufsize;
+/* AirTies End */
 	uint32_t oobsize;   // Amount of OOB data per block (e.g. 16)
 	uint32_t oobavail;  // Available OOB bytes per block
 
@@ -146,6 +158,9 @@ struct mtd_info {
 	const char *name;
 	int index;
 
+#ifdef CONFIG_BCM47XX
+	spinlock_t *mlock;
+#endif
 	/* ecc layout structure pointer - read only ! */
 	struct nand_ecclayout *ecclayout;
 

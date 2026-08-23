@@ -31,5 +31,11 @@ nftl-objs		:= nftlcore.o nftlmount.o
 inftl-objs		:= inftlcore.o inftlmount.o
 
 obj-y		+= chips/ lpddr/ maps/ devices/ nand/ onenand/ tests/
+obj-y           += bcm947xx/
+
+
+# Airties Start
+obj-$(CONFIG_MTD_ROMBLOCK)	+= romblock.o
+# Airties End
 
 obj-$(CONFIG_MTD_UBI)		+= ubi/

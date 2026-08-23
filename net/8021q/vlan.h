@@ -65,6 +65,11 @@ struct vlan_dev_info {
 	unsigned long				cnt_inc_headroom_on_tx;
 	unsigned long				cnt_encap_on_xmit;
 	struct vlan_rx_stats __percpu		*vlan_rx_stats;
+/* AirTies Start */
+#ifdef CONFIG_AIR_BCMTAGS
+	unsigned int bcmmcasttag;
+#endif /* CONFIG_AIR_BCMTAGS */
+/* AirTies End */
 };
 
 static inline struct vlan_dev_info *vlan_dev_info(const struct net_device *dev)

@@ -19,6 +19,15 @@
 #include <linux/jiffies.h>
 #include <linux/delay.h>
 #include <linux/pci-aspm.h>
+
+/* AirTies Start */
+#if defined(CONFIG_PCIE2_PWR_CTRL)
+#include <typedefs.h>
+#include <mach/memory.h>
+#include <mach/io_map.h>
+#include <bcmutils.h>
+#endif /* CONFIG_PCIE2_PWR_CTRL */
+/* AirTies End */
 #include "../pci.h"
 
 #ifdef MODULE_PARAM_PREFIX
@@ -75,11 +84,17 @@ static LIST_HEAD(link_list);
 #define POLICY_DEFAULT 0	/* BIOS default setting */
 #define POLICY_PERFORMANCE 1	/* high performance */
 #define POLICY_POWERSAVE 2	/* high power saving */
+#define POLICY_L0SPOWERSAVE 3	/* Only do L0S */
+#define POLICY_L1POWERSAVE 4	/* Typically same savings as L1+L0s */
+
 static int aspm_policy;
 static const char *policy_str[] = {
 	[POLICY_DEFAULT] = "default",
 	[POLICY_PERFORMANCE] = "performance",
 	[POLICY_POWERSAVE] = "powersave"
+	,
+	[POLICY_L0SPOWERSAVE] = "l0s_powersave",
+	[POLICY_L1POWERSAVE] = "l1_powersave",
 };
 
 #define LINK_RETRAIN_TIMEOUT HZ
@@ -93,6 +108,12 @@ static int policy_to_aspm_state(struct pcie_link_state *link)
 	case POLICY_POWERSAVE:
 		/* Enable ASPM L0s/L1 */
 		return ASPM_STATE_ALL;
+	case POLICY_L0SPOWERSAVE:
+		/* Enable ASPM L0s */
+		return ASPM_STATE_L0S;
+	case POLICY_L1POWERSAVE:
+		/* Enable ASPM L1 */
+		return ASPM_STATE_L1;
 	case POLICY_DEFAULT:
 		return link->aspm_default;
 	}
@@ -103,9 +124,11 @@ static int policy_to_clkpm_state(struct pcie_link_state *link)
 {
 	switch (aspm_policy) {
 	case POLICY_PERFORMANCE:
+	case POLICY_L0SPOWERSAVE:
 		/* Disable ASPM and Clock PM */
 		return 0;
 	case POLICY_POWERSAVE:
+	case POLICY_L1POWERSAVE:
 		/* Disable Clock PM */
 		return 1;
 	case POLICY_DEFAULT:
@@ -735,6 +758,36 @@ void pci_disable_link_state(struct pci_dev *pdev, int state)
 }
 EXPORT_SYMBOL(pci_disable_link_state);
 
+/* Check the link if it can support PCIe ASPM */
+static bool pcie_aspm_link_supported(struct pcie_link_state *link)
+{
+	struct pci_dev *child, *parent = link->pdev;
+	struct pci_bus *linkbus = parent->subordinate;
+	bool ret = true;
+
+	child = list_entry(linkbus->devices.next, struct pci_dev, bus_list);
+
+	/* Upstream component:
+	 * ASM1182 PCIe-Switch doesn't support ASPM
+	 */
+	if (parent->vendor == PCI_VENDOR_ID_ASMEDIA) {
+		if (parent->device == PCI_DEVICE_ID_ASM1182_PCIESW) {
+			ret = false;
+		}
+	}
+	/* Downstream component:
+	 * ASM1182 PCIe-Switch and ASM1061 eSATA don't support ASPM
+	 */
+	else if (child->vendor == PCI_VENDOR_ID_ASMEDIA) {
+		if (child->device == PCI_DEVICE_ID_ASM1182_PCIESW ||
+			child->device == PCI_DEVICE_ID_ASM1061_IDE) {
+			ret = false;
+		}
+	}
+
+	return ret;
+}
+
 static int pcie_aspm_set_policy(const char *val, struct kernel_param *kp)
 {
 	int i;
@@ -752,6 +805,8 @@ static int pcie_aspm_set_policy(const char *val, struct kernel_param *kp)
 	mutex_lock(&aspm_lock);
 	aspm_policy = i;
 	list_for_each_entry(link, &link_list, sibling) {
+		if (!pcie_aspm_link_supported(link))
+			continue;
 		pcie_config_aspm_link(link, policy_to_aspm_state(link));
 		pcie_set_clkpm(link, policy_to_clkpm_state(link));
 	}
@@ -760,19 +815,198 @@ static int pcie_aspm_set_policy(const char *val, struct kernel_param *kp)
 	return 0;
 }
 
+/* AirTies Start */
+#ifdef CONFIG_PCIEASPM_EXTERNAL_CTRL
+void pcie_aspm_change_policy(struct pci_dev *pdev,
+		int aspm_mode)
+{
+	struct pcie_link_state *link, *root;
+	u32 state = 0;
+
+	if( NULL == pdev )
+		return;
+
+	if (aspm_disabled || !pci_is_pcie(pdev))
+		return;
+
+	if( NULL == pdev->link_state ){
+		if( NULL == pdev->bus || NULL == pdev->bus->self )
+			return;
+		pdev = pdev->bus->self;
+	}
+
+	if( NULL == pdev->link_state || NULL == pdev->link_state->root )
+		return;
+
+	root = pdev->link_state->root;
+	if(aspm_mode){
+		state = ASPM_STATE_ALL;
+	}
+	if(pdev->link_state->aspm_enabled == state && pdev->link_state->clkpm_enabled == !!state )
+		return;
+
+	down_read(&pci_bus_sem);
+	mutex_lock(&aspm_lock);
+	pcie_set_clkpm(pdev->link_state, !!state);
+
+	list_for_each_entry(link, &link_list, sibling) {
+		if (link->root != root)
+			continue;
+		if (!pcie_aspm_link_supported(link))
+			continue;
+		pcie_config_aspm_link(link, state);
+	}
+	mutex_unlock(&aspm_lock);
+	up_read(&pci_bus_sem);
+	printk("PCI %s aspm mode selected %s\n",
+			pci_name(pdev), state ? "powersave" : "performance");
+	return;
+}
+EXPORT_SYMBOL(pcie_aspm_change_policy);
+#endif /* CONFIG_PCIEASPM_EXTERNAL_CTRL */
+/* AirTies End */
+
 static int pcie_aspm_get_policy(char *buffer, struct kernel_param *kp)
 {
 	int i, cnt = 0;
+
+/* AirTies Start */
+#ifdef CONFIG_PCIEASPM_EXTERNAL_CTRL
+	struct pcie_link_state *link;
+#endif /* CONFIG_PCIEASPM_EXTERNAL_CTRL */
+/* AirTies End */
+
 	for (i = 0; i < ARRAY_SIZE(policy_str); i++)
 		if (i == aspm_policy)
 			cnt += sprintf(buffer + cnt, "[%s] ", policy_str[i]);
 		else
 			cnt += sprintf(buffer + cnt, "%s ", policy_str[i]);
+
+/* AirTies Start */
+#ifdef CONFIG_PCIEASPM_EXTERNAL_CTRL
+	cnt += sprintf(buffer + cnt, "\n");
+	list_for_each_entry(link, &link_list, sibling) {
+			cnt += sprintf(buffer + cnt, "PCI %s %d %d \n", pci_name(link->pdev),link->aspm_enabled ,link->clkpm_enabled);
+	}
+#endif /* CONFIG_PCIEASPM_EXTERNAL_CTRL */
+/* AirTies End */
 	return cnt;
 }
 
 module_param_call(policy, pcie_aspm_set_policy, pcie_aspm_get_policy,
 	NULL, 0644);
+
+/* AirTies Start */
+#if defined(CONFIG_PCIE2_PWR_CTRL)
+static int pcie2_state = 0;
+
+static int pcie2_get_disable(char *buffer, struct kernel_param *kp)
+{
+	return sprintf(buffer, "%s \n", pcie2_state == 0 ? "enable" : "disable");
+}
+static int pcie2_set_disable(const char *val, struct kernel_param *kp)
+{
+	struct pcie_link_state *link;
+	int found = 0;
+
+	uint32 ccb_mii_base;
+	uint32 dmu_base;
+	uint32 *ccb_mii_mng_ctrl_addr;
+	uint32 *ccb_mii_mng_cmd_data_addr;
+	uint32 usb_clk_control_base;
+	uint32 *cru_rst_addr;
+
+	if(pcie2_state)
+		return 0;
+
+	down_read(&pci_bus_sem);
+	mutex_lock(&aspm_lock);
+
+	list_for_each_entry(link, &link_list, sibling) {
+		if (strncmp(pci_name(link->pdev), "0003", 4) == 0)
+		{
+			found = 1;
+			break;
+		}
+	}
+
+	if (!found)
+	{
+		/* Reg map */
+		dmu_base = (uint32)REG_MAP(0x1800c000, 4096);
+		usb_clk_control_base = (uint32)REG_MAP(0x18014000, 4096);
+		ccb_mii_base = (uint32)REG_MAP(0x18003000, 4096);
+		ccb_mii_mng_ctrl_addr = (uint32 *)(ccb_mii_base + 0x0);
+		ccb_mii_mng_cmd_data_addr = (uint32 *)(ccb_mii_base + 0x4);
+
+		/* 1: CRU_MDIO_CONTROL MDIO_SEL set b00*/
+		writel(0x00000000, (uint32 *)(dmu_base + 0x190));
+
+		/* 2: MDIO setting. set MDC-> MDCDIV is 7'd8 */
+		writel(0x00000088, ccb_mii_mng_ctrl_addr);
+		SPINWAIT(((readl(ccb_mii_mng_ctrl_addr) >> 8 & 1) == 1), 1000);
+
+		/* 3: Set the PCIe SerDes block address to 0x802 */
+		writel(0x57FE8020, ccb_mii_mng_cmd_data_addr);
+		SPINWAIT(((readl(ccb_mii_mng_ctrl_addr) >> 8 & 1) == 1), 1000);
+
+		/* 4: Set the register address to 0x10 and the data to 0x2080 */
+		writel(0x57C22080, ccb_mii_mng_cmd_data_addr);
+		SPINWAIT(((readl(ccb_mii_mng_ctrl_addr) >> 8 & 1) == 1), 1000);
+
+		/* 5: Set the register address to 0x1A and the data to 0x0003 */
+		writel(0x57EA0003, ccb_mii_mng_cmd_data_addr);
+		SPINWAIT(((readl(ccb_mii_mng_ctrl_addr) >> 8 & 1) == 1), 1000);
+
+		/* 6: Set the PCIe SerDes block address to 0x801 */
+		writel(0x57FE8010, ccb_mii_mng_cmd_data_addr);
+		SPINWAIT(((readl(ccb_mii_mng_ctrl_addr) >> 8 & 1) == 1), 1000);
+
+		/* 7: Set the register address to 0x16 and the data to 0xFFFF */
+		writel(0x57DAFFFF, ccb_mii_mng_cmd_data_addr);
+		SPINWAIT(((readl(ccb_mii_mng_ctrl_addr) >> 8 & 1) == 1), 1000);
+
+		/* Set the PCIe port 2 controller and PHY to be in a reset state */
+		writel(0x00000000, (uint32 *)(usb_clk_control_base));
+
+
+
+		/* Reg unmap */
+		REG_UNMAP((void *)ccb_mii_base);
+		REG_UNMAP((void *)usb_clk_control_base);
+
+		mdelay(1);
+
+#if !defined(CONFIG_USB_XHCI_HCD)
+
+		cru_rst_addr = (uint32 *)(dmu_base +  0x184);
+
+		writel((readl(cru_rst_addr) & ~(1 << 3)), cru_rst_addr);
+
+		/* disalbe GENPLL channel 2 output */
+		writel(0xEA68, (uint32 *)(dmu_base +  0x180));
+
+		writel((readl((uint32 *)(dmu_base +  0x144)) | 0x4000), (uint32 *)(dmu_base +  0x144));
+
+		writel(0x00000000, (uint32 *)(dmu_base +  0x180));
+
+		mdelay(1);
+#endif /* !CONFIG_USB_XHCI_HCD */
+		REG_UNMAP((void *)dmu_base);
+		pcie2_state = 1;
+		printk("disable PCIe Port 2 PHY \n");
+	}
+
+	mutex_unlock(&aspm_lock);
+	up_read(&pci_bus_sem);
+
+	return 0;
+}
+
+module_param_call(disablepcie2, pcie2_set_disable, pcie2_get_disable,
+	NULL, 0644);
+#endif /* CONFIG_PCIE2_PWR_CTRL */
+/* AirTies End */
 
 #ifdef CONFIG_PCIEASPM_DEBUG
 static ssize_t link_state_show(struct device *dev,
@@ -916,4 +1150,3 @@ int pcie_aspm_enabled(void)
        return !aspm_disabled;
 }
 EXPORT_SYMBOL(pcie_aspm_enabled);
-

@@ -36,7 +36,7 @@ static int br_pass_frame_up(struct sk_buff *skb)
 	skb->dev = brdev;
 
 	return NF_HOOK(NFPROTO_BRIDGE, NF_BR_LOCAL_IN, skb, indev, NULL,
-		       netif_receive_skb);
+			netif_receive_skb);
 }
 
 /* note: already called with rcu_read_lock */
@@ -52,9 +52,47 @@ int br_handle_frame_finish(struct sk_buff *skb)
 	if (!p || p->state == BR_STATE_DISABLED)
 		goto drop;
 
+	br = p->br;
+/* AirTies Start */
+#ifndef ETHER_TYPE_BRCM
+#define ETHER_TYPE_BRCM 0x886c
+#endif
+	/* To receive locally destinated packets from automesh links, we should not
+	 * drop them if the input bridge port state is blocking.
+	 */
+	if (automesh_hacks_enabled && (p->state == BR_STATE_BLOCKING ||
+		(p->state != BR_STATE_FORWARDING && eth_hdr(skb)->h_proto == __constant_htons(ETHER_TYPE_BRCM)))) {
+		//struct ethhdr *ethh = eth_hdr(skb);
+
+		if ((!(dest[0]&0x01)) && (dst = __br_fdb_get(br, dest)) && dst->is_local) {
+			/*
+			printk("[%s:%i] skb[p=%.4x,DA="ETHER_STR",SA="ETHER_STR"], dev[%s] BLOCKED, local, non-mcast, passing up\n",
+					__func__, __LINE__, htons(skb->protocol),
+					ETHER_ADDR(ethh->h_dest), ETHER_ADDR(ethh->h_source),
+					skb->dev->name); */
+			skb2 = skb_clone(skb, GFP_ATOMIC);
+			if (skb2) {
+				BR_INPUT_SKB_CB(skb2)->brdev = br->dev;
+				br_pass_frame_up(skb2);
+			}
+			goto drop;
+		} else {
+			/*
+			printk("[%s:%i] skb[p=%.4x,DA="ETHER_STR",SA="ETHER_STR"], dev[%s] BLOCKED, dropping\n",
+					__func__, __LINE__, htons(skb->protocol),
+					ETHER_ADDR(ethh->h_dest), ETHER_ADDR(ethh->h_source),
+					skb->dev->name); */
+			goto drop;
+		}
+	}
+/* AirTies End */
 	/* insert into forwarding database after filtering to avoid spoofing */
 	br = p->br;
+#ifdef HNDCTF
+	br_fdb_update(br, p, eth_hdr(skb)->h_source, skb);
+#else
 	br_fdb_update(br, p, eth_hdr(skb)->h_source);
+#endif
 
 	if (is_multicast_ether_addr(dest) &&
 	    br_multicast_rcv(br, p, skb))
@@ -76,7 +114,7 @@ int br_handle_frame_finish(struct sk_buff *skb)
 	if (is_multicast_ether_addr(dest)) {
 		mdst = br_mdb_get(br, skb);
 		if (mdst || BR_INPUT_SKB_CB_MROUTERS_ONLY(skb)) {
-			if ((mdst && !hlist_unhashed(&mdst->mglist)) ||
+			if ((mdst && mdst->mglist) ||
 			    br_multicast_is_router(br))
 				skb2 = skb;
 			br_multicast_forward(mdst, skb, skb2);
@@ -87,7 +125,15 @@ int br_handle_frame_finish(struct sk_buff *skb)
 			skb2 = skb;
 
 		br->dev->stats.multicast++;
-	} else if ((dst = __br_fdb_get(br, dest)) && dst->is_local) {
+	} else if (((dst = __br_fdb_get(br, dest)) && dst->is_local) ||
+#ifdef BCM_GMAC3
+		(htons(skb->protocol) == 0x88c7) ||
+		/* 0x88c7 is EAPOL Preauth frame, and for gmac3_enable/ATLAS configuration
+		 * Platforms,we are allowing this packet to reach upto EAPD-> NAS, as bridge
+		 * does not have the radio interfaces in it's port list.
+		 */
+#endif
+		0) {
 		skb2 = skb;
 		/* Do not forward the packet since it's local. */
 		skb = NULL;
@@ -115,7 +161,11 @@ static int br_handle_local_finish(struct sk_buff *skb)
 {
 	struct net_bridge_port *p = br_port_get_rcu(skb->dev);
 
+#ifdef HNDCTF
+	br_fdb_update(p->br, p, eth_hdr(skb)->h_source, skb);
+#else
 	br_fdb_update(p->br, p, eth_hdr(skb)->h_source);
+#endif
 	return 0;	 /* process further */
 }
 
@@ -180,6 +230,20 @@ forward:
 		}
 		/* fall through */
 	case BR_STATE_LEARNING:
+
+/* AirTies Start */
+	  /* For automesh to work, bridge shouldn't drop packets received from
+	  * blocked links.  If the packet has to be dropped, it will be done
+	  * in br_handle_frame_finish
+	  * -Firat Birlik/2012-04-09
+	  */
+	case BR_STATE_LISTENING:
+	case BR_STATE_BLOCKING:
+		if (p->state == BR_STATE_BLOCKING) {
+			if (!automesh_hacks_enabled)
+				goto drop;
+		}
+/* AirTies End */
 		if (!compare_ether_addr(p->br->dev->dev_addr, dest))
 			skb->pkt_type = PACKET_HOST;
 

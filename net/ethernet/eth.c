@@ -362,6 +362,29 @@ EXPORT_SYMBOL(ether_setup);
 
 struct net_device *alloc_etherdev_mq(int sizeof_priv, unsigned int queue_count)
 {
+/* AirTies Start */
+#ifdef CONFIG_AIR_BAL_NFS
+	/**
+	 * It is more practical  to use nfs as rootfs through out
+	 * firmware development of GW boards.  However, GW firmware
+	 * directly manipulate network interfaces right after
+	 * rootfs is mounted and ineviatibly nfs connections drop out.
+	 * As a workaround pre attached USB ethernet dongles can be
+	 * used for mounting rootfs over NFS. This hack makes sure
+	 * that before rootfs mounted, ethernet interface names are
+	 * assigned with a different convention, known that
+	 * AirTies firmware is not dealing with.
+	 */
+	/* extern char * nvram_get(const char *);
+	  char * rootfs = nvram_get("rootfs_type");
+	  if(rootfs){
+	  if( 0 == strcmp(rootfs,"nfs"))*/
+	if (is_module_text_address((unsigned long)__builtin_return_address(0))) {
+			return alloc_netdev_mq(sizeof_priv, "eth%d", ether_setup, queue_count);
+	}
+	return alloc_netdev_mq(sizeof_priv, "keth%d", ether_setup, queue_count);
+#endif /* CONFIG_AIR_BAL_NFS */
+/* AirTies End */
 	return alloc_netdev_mq(sizeof_priv, "eth%d", ether_setup, queue_count);
 }
 EXPORT_SYMBOL(alloc_etherdev_mq);

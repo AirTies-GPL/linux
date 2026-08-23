@@ -121,6 +121,9 @@ int mtdram_init_device(struct mtd_info *mtd, void *mapped_address,
 	mtd->flags = MTD_CAP_RAM;
 	mtd->size = size;
 	mtd->writesize = 1;
+/* AirTies Start */
+	mtd->writebufsize = 64; /* Mimic CFI NOR flashes */
+/* AirTies End */
 	mtd->erasesize = MTDRAM_ERASE_SIZE;
 	mtd->priv = mapped_address;
 

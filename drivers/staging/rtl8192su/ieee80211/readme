@@ -158,5 +158,3 @@ take its turn.
 Thus the stop function needs both the locks.
 Funny in the syncro scan the lock 2 play its role (as both the syncro_scan
 function and the stop scan function are called with this semaphore held).
-
-

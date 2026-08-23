@@ -239,6 +239,3 @@ used just like alloc_area_pmd to check which page table entry is desired,
 and a physical page is allocated and the table entry updated. All of this
 is repeated at the top-level until the entire address range specified has 
 been mapped.
-
-
-

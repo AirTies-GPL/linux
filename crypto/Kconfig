@@ -345,6 +345,12 @@ config CRYPTO_MD5
 	help
 	  MD5 message digest algorithm (RFC1321).
 
+config CRYPTO_MD5_EXP_FUNC
+	bool "MD5 algorith func"
+	depends on CRYPTO_MD5
+	help
+	  MD5 function for kernel.
+
 config CRYPTO_MICHAEL_MIC
 	tristate "Michael MIC keyed digest algorithm"
 	select CRYPTO_HASH

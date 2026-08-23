@@ -90,6 +90,20 @@ u16 vlan_dev_vlan_id(const struct net_device *dev)
 }
 EXPORT_SYMBOL(vlan_dev_vlan_id);
 
+u16 vlan_dev_vlan_flags(const struct net_device *dev)
+{
+	return vlan_dev_info(dev)->flags;
+}
+EXPORT_SYMBOL(vlan_dev_vlan_flags);
+
+u16 vlan_dev_vlan_qos(const struct net_device *dev)
+{
+	if (vlan_dev_info(dev)->egress_priority_map[0])
+		return vlan_dev_info(dev)->egress_priority_map[0]->vlan_qos;
+	else
+		return 0;
+}
+EXPORT_SYMBOL(vlan_dev_vlan_qos);
 static gro_result_t
 vlan_gro_common(struct napi_struct *napi, struct vlan_group *grp,
 		unsigned int vlan_tci, struct sk_buff *skb)

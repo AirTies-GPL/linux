@@ -974,7 +974,14 @@ void __mark_inode_dirty(struct inode *inode, int flags)
 		 */
 		if (!was_dirty) {
 			bdi = inode_to_bdi(inode);
+/* AirTies Start */
+			if (!bdi)
+				goto out;
+/* AirTies End */
 
+			if (!bdi)
+				goto out;
+					
 			if (bdi_cap_writeback_dirty(bdi)) {
 				WARN(!test_bit(BDI_registered, &bdi->state),
 				     "bdi-%s not registered\n", bdi->name);

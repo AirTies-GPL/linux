@@ -1,4 +1,4 @@
-$Id: README.audio,v 1.8 1999/07/11 17:17:29 armin Exp $
+$Id: README.audio,v 1.8 1999/07/11 17:17:29 Exp $
 
 ISDN subsystem for Linux.
   Description of audio mode.
@@ -135,4 +135,3 @@ General behavior and description of data formats/protocol.
     AT-command-line (i.e.: "AT+VTX+VRX"), full-duplex-mode is selected.
 	In this mode, the only way to stop recording is sending <DLE><DC4>
     and the only way to stop playback is to send <DLE><ETX>.
-

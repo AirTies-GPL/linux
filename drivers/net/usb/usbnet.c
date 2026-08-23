@@ -1022,7 +1022,6 @@ void usbnet_tx_timeout (struct net_device *net)
 	unlink_urbs (dev, &dev->txq);
 	tasklet_schedule (&dev->bh);
 
-	// FIXME: device recovery -- reset?
 }
 EXPORT_SYMBOL_GPL(usbnet_tx_timeout);
 
@@ -1336,12 +1335,6 @@ usbnet_probe (struct usb_interface *udev, const struct usb_device_id *prod)
 	 * bind() should set rx_urb_size in that case.
 	 */
 	dev->hard_mtu = net->mtu + net->hard_header_len;
-#if 0
-// dma_supported() is deeply broken on almost all architectures
-	// possible with some EHCI controllers
-	if (dma_supported (&udev->dev, DMA_BIT_MASK(64)))
-		net->features |= NETIF_F_HIGHDMA;
-#endif
 
 	net->netdev_ops = &usbnet_netdev_ops;
 	net->watchdog_timeo = TX_TIMEOUT_JIFFIES;
@@ -1358,8 +1351,27 @@ usbnet_probe (struct usb_interface *udev, const struct usb_device_id *prod)
 		// else "eth%d" when there's reasonable doubt.  userspace
 		// can rename the link if it knows better.
 		if ((dev->driver_info->flags & FLAG_ETHER) != 0 &&
-		    (net->dev_addr [0] & 0x02) == 0)
+		    (net->dev_addr [0] & 0x02) == 0) {
 			strcpy (net->name, "eth%d");
+
+/* AirTies Start */
+	/*
+	 * It is more practical  to use nfs as rootfs through out
+	 * firmware development of GW boards.  However, GW firmware
+	 * directly manipulates network interfaces right after
+	 * rootfs is mounted and ineviatibly nfs connections drop out.
+	 * As a workaround, pre-attached USB ethernet dongles can be
+	 * used for mounting rootfs over NFS. This hack makes sure
+	 * that before rootfs mounted, ethernet interface names are
+	 * assigned with a different convention, known that
+	 * AirTies firmware is not dealing with.*/
+#ifdef CONFIG_AIR_BAL_NFS
+			if (!is_module_text_address((unsigned long)__builtin_return_address(0))) {
+				strcpy (net->name, "keth%d");
+			}
+#endif /* CONFIG_AIR_BAL_NFS */
+/* AirTies End */
+		}
 		/* WLAN devices should always be named "wlan%d" */
 		if ((dev->driver_info->flags & FLAG_WLAN) != 0)
 			strcpy(net->name, "wlan%d");

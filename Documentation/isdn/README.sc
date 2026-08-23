@@ -278,4 +278,3 @@ in a segmentation fault when 'insmod'ed. This problem was created when one of
 the isdn4linux parameters, (isdn_ctrl, data field) was filled in. In some
 cases, this data field was NULL, and was left unchecked, so when it was
 referenced... segv. The bug has been fixed around line 63-68 of event.c.
-

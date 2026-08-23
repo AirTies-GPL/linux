@@ -24,6 +24,9 @@ static struct {
 
 enum {
 	CSD_FLAG_LOCK		= 0x01,
+/* AirTies Start */
+	CSD_FLAG_WAIT		= 0x02,
+/* AirTies End */
 };
 
 struct call_function_data {
@@ -120,7 +123,9 @@ static void csd_lock(struct call_single_data *data)
 
 static void csd_unlock(struct call_single_data *data)
 {
-	WARN_ON(!(data->flags & CSD_FLAG_LOCK));
+/* AirTies Start */
+	WARN_ON((data->flags & CSD_FLAG_WAIT) && !(data->flags & CSD_FLAG_LOCK));
+/* AirTies End */
 
 	/*
 	 * ensure we're all done before releasing data:
@@ -141,6 +146,11 @@ void generic_exec_single(int cpu, struct call_single_data *data, int wait)
 	struct call_single_queue *dst = &per_cpu(call_single_queue, cpu);
 	unsigned long flags;
 	int ipi;
+
+/* AirTies Start */
+	if (wait)
+		data->flags |= CSD_FLAG_WAIT;
+/* AirTies End */
 
 	raw_spin_lock_irqsave(&dst->lock, flags);
 	ipi = list_empty(&dst->list);

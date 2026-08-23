@@ -1340,13 +1340,6 @@ void register_console(struct console *newcon)
 	}
 	release_console_sem();
 
-	/*
-	 * By unregistering the bootconsoles after we enable the real console
-	 * we get the "console xxx enabled" message on all the consoles -
-	 * boot consoles, real consoles, etc - this is to ensure that end
-	 * users know there might be something in the kernel's log buffer that
-	 * went to the bootconsole (that they do not see on the real console)
-	 */
 	if (bcon && ((newcon->flags & (CON_CONSDEV | CON_BOOT)) == CON_CONSDEV)) {
 		/* we need to iterate through twice, to make sure we print
 		 * everything out, before we unregister the console(s)
@@ -1574,4 +1567,41 @@ void kmsg_dump(enum kmsg_dump_reason reason)
 		dumper->dump(dumper, reason, s1, l1, s2, l2);
 	spin_unlock_irqrestore(&dump_list_lock, flags);
 }
+
+/* AirTies Start */
+#if defined(CONFIG_AIR_CRASH_LOG)
+unsigned air_read_log_buf (char *buf, unsigned int len)
+{
+	unsigned long flags;
+	unsigned start,i;
+	spin_lock_irqsave(&logbuf_lock, flags);
+	start = log_end > len ? log_end - len : 0;
+	for (i = 0; start < log_end && i < len; i++)
+	{
+		buf[i] = LOG_BUF(start);
+		start++;
+	}
+	spin_unlock_irqrestore(&logbuf_lock, flags);
+	return i;
+}
+#endif /* AIR_CRASH_LOG */
+/* AirTies End */
+#ifdef CONFIG_CRASHLOG
+/*
+ * To write the kernel log buffer to nvram on a crash we need a pointer to it,
+ * so return the buffer and the size of it. We also write some info into the
+ * log so that postprocessing tools can find the current location in the
+ * rotating buffer
+ */
+char *get_logbuf (void)
+{
+	printk("NVRAM LOG %d %d %d\n",log_buf_len,log_start,log_end);
+	return (log_buf);
+}
+
+int get_logsize (void)
+{
+	return (log_buf_len);
+}
+#endif
 #endif

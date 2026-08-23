@@ -195,6 +195,21 @@ out:
 		kfree_skb(skb);
 }
 
+/* AirTies Start | called with rcu_read_lock */
+void br_flood_deliver_to_one(struct net_bridge *br, struct sk_buff *skb)
+{
+	struct net_bridge_port *p;
+
+	list_for_each_entry_rcu(p, &br->port_list, list) {
+		if (should_deliver(p, skb)) {
+			__br_deliver(p, skb);
+			return;
+		}
+	}
+
+	kfree_skb(skb);
+}
+/* AirTies End */
 
 /* called with rcu_read_lock */
 void br_flood_deliver(struct net_bridge *br, struct sk_buff *skb)
@@ -243,6 +258,18 @@ static void br_multicast_flood(struct net_bridge_mdb_entry *mdst,
 			p = rcu_dereference(p->next);
 		if ((unsigned long)rport >= (unsigned long)port)
 			rp = rcu_dereference(rp->next);
+	}
+
+	if (!prev &&
+	    skb->protocol == htons(ETH_P_IP) &&
+	    ip_hdr(skb)->daddr == in_aton("239.255.255.250")) {
+		struct net_bridge_port *port;
+
+		list_for_each_entry_rcu(port, &br->port_list, list) {
+			prev = maybe_deliver(prev, port, skb, __packet_hook);
+			if (IS_ERR(prev))
+				goto out;
+		}
 	}
 
 	if (!prev)

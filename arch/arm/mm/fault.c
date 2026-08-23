@@ -158,14 +158,17 @@ __do_user_fault(struct task_struct *tsk, unsigned long addr,
 {
 	struct siginfo si;
 
-#ifdef CONFIG_DEBUG_USER
-	if (user_debug & UDBG_SEGV) {
+/* AirTies Start */
+/* #ifdef CONFIG_DEBUG_USER */
+/*	if (user_debug & UDBG_SEGV) { */
+ 		printk("***  air_dump UDBG_SEGV *** \n");
 		printk(KERN_DEBUG "%s: unhandled page fault (%d) at 0x%08lx, code 0x%03x\n",
 		       tsk->comm, sig, addr, fsr);
 		show_pte(tsk->mm, addr);
 		show_regs(regs);
-	}
-#endif
+/*	} */
+/* #endif */
+/* AirTies End */
 
 	tsk->thread.address = addr;
 	tsk->thread.error_code = fsr;
@@ -398,9 +401,6 @@ do_translation_fault(unsigned long addr, unsigned int fsr,
 
 	index = pgd_index(addr);
 
-	/*
-	 * FIXME: CP15 C1 is write only on ARMv3 architectures.
-	 */
 	pgd = cpu_get_pgd() + index;
 	pgd_k = init_mm.pgd + index;
 

@@ -1,4 +1,4 @@
-$Id: README.icn,v 1.7 2000/08/06 09:22:51 armin Exp $
+$Id: README.icn,v 1.7 2000/08/06 09:22:51 Exp $
 
 You can get the ICN-ISDN-card from:
 
@@ -145,4 +145,3 @@ Loading the firmware into the card:
 
   For further documentation (adding more ICN-cards), refer to the manpage
   icnctrl.8 which is included in the isdn4k-utils package.
-

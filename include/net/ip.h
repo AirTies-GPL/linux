@@ -96,6 +96,9 @@ extern int		ip_build_and_send_pkt(struct sk_buff *skb, struct sock *sk,
 extern int		ip_rcv(struct sk_buff *skb, struct net_device *dev,
 			       struct packet_type *pt, struct net_device *orig_dev);
 extern int		ip_local_deliver(struct sk_buff *skb);
+#ifdef CTF_LOCAL
+extern int		ctf_net_proto_handler(struct sk_buff *s, int network_offset, int iplen);
+#endif /* CTF_LOCAL */
 extern int		ip_mr_input(struct sk_buff *skb);
 extern int		ip_output(struct sk_buff *skb);
 extern int		ip_mc_output(struct sk_buff *skb);
@@ -248,11 +251,6 @@ extern void __ip_select_ident(struct iphdr *iph, struct dst_entry *dst, int more
 static inline void ip_select_ident(struct iphdr *iph, struct dst_entry *dst, struct sock *sk)
 {
 	if (iph->frag_off & htons(IP_DF)) {
-		/* This is only to work around buggy Windows95/2000
-		 * VJ compression implementations.  If the ID field
-		 * does not change, they drop every other packet in
-		 * a TCP stream using header compression.
-		 */
 		iph->id = (sk && inet_sk(sk)->inet_daddr) ?
 					htons(inet_sk(sk)->inet_id++) : 0;
 	} else

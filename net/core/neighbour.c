@@ -1280,10 +1280,15 @@ static void neigh_proxy_process(unsigned long arg)
 		if (tdif <= 0) {
 			struct net_device *dev = skb->dev;
 			__skb_unlink(skb, &tbl->proxy_queue);
-			if (tbl->proxy_redo && netif_running(dev))
+/* AirTies Start */
+			if (tbl->proxy_redo && netif_running(dev)) {
+				rcu_read_lock();
 				tbl->proxy_redo(skb);
-			else
+				rcu_read_unlock();
+			} else {
 				kfree_skb(skb);
+			}
+/* AirTies End */
 
 			dev_put(dev);
 		} else if (!sched_next || tdif < sched_next)
@@ -2800,4 +2805,3 @@ static int __init neigh_init(void)
 }
 
 subsys_initcall(neigh_init);
-

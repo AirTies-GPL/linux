@@ -1,3 +1,4 @@
+/* Modified by Broadcom Corp. Portions Copyright (c) Broadcom Corp, 2012. */
 /*
  *  linux/arch/arm/lib/memset.S
  *
@@ -13,6 +14,7 @@
 #include <asm/assembler.h>
 
 	.text
+	.section .text.fastpath, "a"
 	.align	5
 	.word	0
 
@@ -34,6 +36,7 @@ ENTRY(memset)
 /*
  * we know that the pointer in r0 is aligned to a word boundary.
  */
+	and	r1, r1, #255		@ zero out sign bits - ref:libc-ports/arm/2005/
 	orr	r1, r1, r1, lsl #8
 	orr	r1, r1, r1, lsl #16
 	mov	r3, r1
